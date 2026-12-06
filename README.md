@@ -12,7 +12,7 @@ cMOSS 是一个专为 MOSS-Image 打造的本地文生图推理程序，内置�
 
 运行 cMOSS 需要准备以下四类文件：
 
-1. **主程序（`cmoss.exe`）**：直接前往本仓库的 [Releases](https://github.com/eastmoe/cMOSS/releases) 页面下载对应平台的压缩包（如 `cmoss-0.0.2-win-cu129.zip` 或 `cmoss-0.0.2-win-rocm102.zip`）。GPU 算子编入主程序，压缩包随附对应的运行时 DLL。安装兼容的显卡驱动后，解压即可运行。
+1. **主程序（`cmoss.exe`）**：直接前往本仓库的 [Releases](https://github.com/eastmoe/cMOSS/releases) 页面下载对应平台的压缩包（如 `cmoss-0.0.3-win-cu129.zip` 或 `cmoss-0.0.3-win-rocm102.zip`）。GPU 算子编入主程序，压缩包随附对应的运行时 DLL。安装兼容的显卡驱动后，解压即可运行。
 2. **文本编码器、扩散模型、VAE**：这三类模型文件可直接前往 ModelScope 下载：<https://modelscope.cn/comfy-org/moss-image>
 
 ## 当前局限
