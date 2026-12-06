@@ -314,7 +314,9 @@ function updateHardwareUI(hw, job, srv) {
   setWidth('mon-ram-bar', `${ramPct.toFixed(1)}%`);
 
   setText('mon-gpu-name', hw.gpu_name || '--');
-  setText('mon-gpu-arch', `SM ${hw.sm_major}.${hw.sm_minor} (${hw.sm_count} SM · ${hw.backend})`);
+  const arch = hw.gpu_arch || `SM ${hw.sm_major}.${hw.sm_minor}`;
+  const computeUnit = hw.backend === 'ROCM' ? 'CU' : 'SM';
+  setText('mon-gpu-arch', `${arch} (${hw.sm_count} ${computeUnit} · ${hw.backend})`);
   setText('mon-driver-mode', hw.driver_mode || '--');
   setText('mon-host-cache', `${formatGiB(hw.host_model_cache_bytes)} GiB`);
 
@@ -324,7 +326,7 @@ function updateHardwareUI(hw, job, srv) {
   setText('mon-job-status', job?.busy ? `${job.stage || '运行中'} (${job.step || 0}/${job.total_steps || 0})` : '空闲');
 
   if (srv) {
-    setText('sys-version', `cMOSS ${srv.version || 'M5'}`);
+    setText('sys-version', `cMOSS ${srv.version || '0.0.2'}`);
     setText('sys-endpoint', `${srv.host || '127.0.0.1'}:${srv.port || '--'}`);
     setText('sys-config-path', srv.config_path || '--');
     if (srv.paths) {

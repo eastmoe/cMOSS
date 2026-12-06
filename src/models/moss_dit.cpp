@@ -118,7 +118,7 @@ void build_moss_4d_pos_ids(int64_t H_lat, int64_t W_lat, int64_t text_len, std::
 
 MossDiT::~MossDiT() {
     graphs_.clear();
-    if (graph_stream_) cudaStreamDestroy(graph_stream_);
+    if (graph_stream_) (void)cudaStreamDestroy(graph_stream_);
 }
 
 void MossDiT::set_graph_arena(const VramArena* arena) {
@@ -134,6 +134,10 @@ Status MossDiT::load(
     cudaStream_t stream) {
     ScopedNvtxRange range("DiT model upload");
     ScopedTimer timer;
+    auto dispatcher = SMDispatcher::current();
+    if (!dispatcher.ok()) return dispatcher.status();
+    flash_attention_ = options_.attention == DiTAttention::FlashMma
+        ? dispatcher.value().ops().flash_attn : nullptr;
     set_graph_arena(&arena);
     if (options_.cuda_graph && !graph_stream_) {
         CMOSS_CHECK_CUDA(cudaStreamCreateWithFlags(&graph_stream_, cudaStreamNonBlocking));
@@ -354,7 +358,7 @@ Status MossDiT::apply_lora(
                 static_cast<const float*>(d_up.value()), static_cast<const float*>(d_down.value()), false,
                 static_cast<float*>(d_delta.value()),
                 mod.out_dim, mod.in_dim, mod.rank, stream));
-            CMOSS_RETURN_IF_ERROR(sm70::merge_lora_to_f16_weight(
+            CMOSS_RETURN_IF_ERROR(cuda_ops::merge_lora_to_f16_weight(
                 target_lw->weight_f16_mut,
                 row_offset,
                 static_cast<const float*>(d_delta.value()),
@@ -405,16 +409,16 @@ Status MossDiT::run_linear(
     const float* col_scales = w.weight_scale;
     if (w.is_int8) {
         ScopedNvtxRange range("DiT INT8 weight unpack");
-        CMOSS_RETURN_IF_ERROR(sm70::dequant_i8_to_f16_raw(
+        CMOSS_RETURN_IF_ERROR(cuda_ops::dequant_i8_to_f16_raw(
             w.weight_i8, sc.unpacked_f16, static_cast<size_t>(w.out_features * w.in_features), stream));
         weight = sc.unpacked_f16;
     } else if (w.weight_non_native) {
         ScopedNvtxRange range("DiT BF16 or FP32 weight conversion");
         if (w.dtype == DType::BF16) {
-            CMOSS_RETURN_IF_ERROR(sm70::bf16_to_f16_row_scaled(
+            CMOSS_RETURN_IF_ERROR(cuda_ops::bf16_to_f16_row_scaled(
                 w.weight_non_native, sc.unpacked_f16, sc.weight_row_scales, w.out_features, w.in_features, stream));
         } else {
-            CMOSS_RETURN_IF_ERROR(sm70::f32_to_f16_row_scaled(
+            CMOSS_RETURN_IF_ERROR(cuda_ops::f32_to_f16_row_scaled(
                 static_cast<const float*>(w.weight_non_native), sc.unpacked_f16, sc.weight_row_scales,
                 w.out_features, w.in_features, stream));
         }
@@ -430,13 +434,13 @@ Status MossDiT::run_linear(
             ScopedNvtxRange range(input_situ ? "DiT fused SiTU" :
                 (w.convrot ? "DiT activation ConvRot" : "DiT activation FP16 conversion"));
             if (input_situ) {
-                CMOSS_RETURN_IF_ERROR(sm70::dit_situ_to_f16(
+                CMOSS_RETURN_IF_ERROR(cuda_ops::dit_situ_to_f16(
                     x_chunk, sc.act_f16, cur_M, w.in_features, w.convrot, stream));
             } else if (w.convrot) {
-                CMOSS_RETURN_IF_ERROR(sm70::convrot_fwht256_f32_to_f16_scaled(
+                CMOSS_RETURN_IF_ERROR(cuda_ops::convrot_fwht256_f32_to_f16_scaled(
                     x_chunk, sc.act_f16, sc.row_scales, cur_M, w.in_features, stream));
             } else {
-                CMOSS_RETURN_IF_ERROR(sm70::f32_to_f16_row_scaled(
+                CMOSS_RETURN_IF_ERROR(cuda_ops::f32_to_f16_row_scaled(
                     x_chunk, sc.act_f16, sc.row_scales, cur_M, w.in_features, stream));
             }
         }
@@ -447,7 +451,7 @@ Status MossDiT::run_linear(
                 sc.cublas_ws, sc.cublas_ws_bytes, stream));
         }
         if (!input_situ || col_scales || w.bias.data) {
-            CMOSS_RETURN_IF_ERROR(sm70::dit_linear_epilogue_f32(
+            CMOSS_RETURN_IF_ERROR(cuda_ops::dit_linear_epilogue_f32(
                 y_chunk, input_situ ? nullptr : sc.row_scales, col_scales, w.bias.data,
                 static_cast<int>(cur_M), static_cast<int>(w.out_features), stream, w.bias.dtype));
         }
@@ -458,7 +462,7 @@ Status MossDiT::run_linear(
                 x_chunk, ad.down, sc.lora_tmp_f32, cur_M, ad.rank, ad.in_dim, stream));
             CMOSS_RETURN_IF_ERROR(gemm_.linear_f32(
                 sc.lora_tmp_f32, ad.up, sc.lora_delta_f32, cur_M, ad.out_dim, ad.rank, stream));
-            CMOSS_RETURN_IF_ERROR(sm70::add_scaled_strided_cols_f32(
+            CMOSS_RETURN_IF_ERROR(cuda_ops::add_scaled_strided_cols_f32(
                 y_chunk, w.out_features, ad.col_offset, sc.lora_delta_f32, cur_M, ad.out_dim, ad.scale, stream));
         }
     }
@@ -583,7 +587,8 @@ Status MossDiT::forward(
     auto ctx_dev_r = alloc_f32(static_cast<size_t>(text_len * cfg_.text_dim)); if (!ctx_dev_r.ok()) return ctx_dev_r.status();
     void* flash_packed = nullptr;
     float* flash_maxima = nullptr;
-    if (options_.attention == DiTAttention::FlashMma && S >= 512) {
+    const bool use_flash_attention = flash_attention_ && S >= 512;
+    if (use_flash_attention) {
         auto packed = alloc_void(static_cast<size_t>(3 * S * D) * sizeof(uint16_t));
         if (!packed.ok()) return packed.status();
         auto maxima = alloc_f32(static_cast<size_t>(3 * cfg_.num_heads));
@@ -600,7 +605,7 @@ Status MossDiT::forward(
     float* legacy_scores = nullptr;
     void* legacy_probs = nullptr;
     float* legacy_out = nullptr;
-    if (!flash_packed && S >= 1024) {
+    if (!use_flash_attention && S >= 1024) {
         auto scales = alloc_f32(3);
         auto k_buf = alloc_void(static_cast<size_t>(S * HD) * sizeof(uint16_t));
         auto v_buf = alloc_void(static_cast<size_t>(S * HD) * sizeof(uint16_t));
@@ -655,10 +660,10 @@ Status MossDiT::forward(
     }
 
     auto enqueue_model = [&]() -> Status {
-        if (rope) CMOSS_RETURN_IF_ERROR(sm70::dit_build_rope_4d_f32(pos_ids, rope, S, cfg_.rope_theta, stream));
+        if (rope) CMOSS_RETURN_IF_ERROR(cuda_ops::dit_build_rope_4d_f32(pos_ids, rope, S, cfg_.rope_theta, stream));
         // Time embedding & shared modulations
         CMOSS_RETURN_IF_ERROR(run_linear(time_in_, t_emb, vec, 1, sc, stream));
-        CMOSS_RETURN_IF_ERROR(sm70::silu_inplace_f32(vec, static_cast<size_t>(D), stream));
+        CMOSS_RETURN_IF_ERROR(cuda_ops::silu_inplace_f32(vec, static_cast<size_t>(D), stream));
         CMOSS_RETURN_IF_ERROR(run_linear(time_out_, vec, y, 1, sc, stream));
         CMOSS_RETURN_IF_ERROR(run_linear(shared_mod_, y, mod, 1, sc, stream));
         CMOSS_RETURN_IF_ERROR(run_linear(head_mod_, y, head_mod, 1, sc, stream));
@@ -678,29 +683,29 @@ Status MossDiT::forward(
         const float* txt_pos_ids = pos_ids + img_len * 4;
         for (int bi = 0; bi < 2; ++bi) {
             const auto& tb = text_blocks_[bi];
-            CMOSS_RETURN_IF_ERROR(sm70::modulated_rmsnorm_f32(
+            CMOSS_RETURN_IF_ERROR(cuda_ops::modulated_rmsnorm_f32(
                 txt, tb.norm1.data, nullptr, nullptr, y, text_len, D, cfg_.rms_norm_eps, stream, tb.norm1.dtype));
             CMOSS_RETURN_IF_ERROR(run_linear(tb.qkv, y, qkv, text_len, sc, stream));
-            CMOSS_RETURN_IF_ERROR(sm70::dit_qk_norm_rope_4d_f32(
+            CMOSS_RETURN_IF_ERROR(cuda_ops::dit_qk_norm_rope_4d_f32(
                 qkv, nullptr, nullptr, nullptr, q, k, v,
                 tb.q_norm.data, tb.k_norm.data, txt_pos_ids, text_len, cfg_.num_heads, cfg_.head_dim,
                 cfg_.rope_theta, cfg_.rms_norm_eps, stream, rope ? rope + img_len * 128 : nullptr, tb.q_norm.dtype, tb.k_norm.dtype));
-            CMOSS_RETURN_IF_ERROR(sm70::dit_bidirectional_flash_attn_f32(
+            CMOSS_RETURN_IF_ERROR(cuda_ops::dit_bidirectional_flash_attn_f32(
                 q, k, v, attn_out, text_len, cfg_.num_heads, cfg_.head_dim, stream));
             CMOSS_RETURN_IF_ERROR(run_linear(tb.proj, attn_out, y, text_len, sc, stream));
-            CMOSS_RETURN_IF_ERROR(sm70::add_scaled_f32(txt, y, 1.0f, static_cast<size_t>(text_len * D), stream));
+            CMOSS_RETURN_IF_ERROR(cuda_ops::add_scaled_f32(txt, y, 1.0f, static_cast<size_t>(text_len * D), stream));
 
-            CMOSS_RETURN_IF_ERROR(sm70::modulated_rmsnorm_f32(
+            CMOSS_RETURN_IF_ERROR(cuda_ops::modulated_rmsnorm_f32(
                 txt, tb.norm2.data, nullptr, nullptr, y, text_len, D, cfg_.rms_norm_eps, stream, tb.norm2.dtype));
             CMOSS_RETURN_IF_ERROR(run_linear(tb.ffn_up, y, ffn_buf, text_len, sc, stream));
             CMOSS_RETURN_IF_ERROR(run_linear(tb.ffn_gate, y, ffn_gate, text_len, sc, stream));
-            CMOSS_RETURN_IF_ERROR(sm70::dit_situ_f32(ffn_buf, ffn_gate, ffn_act, text_len, F, false, stream));
+            CMOSS_RETURN_IF_ERROR(cuda_ops::dit_situ_f32(ffn_buf, ffn_gate, ffn_act, text_len, F, false, stream));
             CMOSS_RETURN_IF_ERROR(run_linear(tb.ffn_down, ffn_act, y, text_len, sc, stream));
-            CMOSS_RETURN_IF_ERROR(sm70::add_scaled_f32(txt, y, 1.0f, static_cast<size_t>(text_len * D), stream));
+            CMOSS_RETURN_IF_ERROR(cuda_ops::add_scaled_f32(txt, y, 1.0f, static_cast<size_t>(text_len * D), stream));
         }
 
         // VideoEmbedder: writes into x[0 .. img_len - 1]
-        CMOSS_RETURN_IF_ERROR(sm70::nchw_to_nhwc_f32(lat_nchw_dev, lat_nhwc_r.value(), C, H_lat, W_lat, stream));
+        CMOSS_RETURN_IF_ERROR(cuda_ops::nchw_to_nhwc_f32(lat_nchw_dev, lat_nhwc_r.value(), C, H_lat, W_lat, stream));
         CMOSS_RETURN_IF_ERROR(run_linear(video_embedder_, lat_nhwc_r.value(), x, img_len, sc, stream));
 
         // 42 Single-Stream Blocks
@@ -710,11 +715,11 @@ Status MossDiT::forward(
 
             for (int64_t off = 0; off < S; off += chunk_S) {
                 const int64_t cur = std::min(chunk_S, S - off);
-                CMOSS_RETURN_IF_ERROR(sm70::modulated_rmsnorm_f32(
+                CMOSS_RETURN_IF_ERROR(cuda_ops::modulated_rmsnorm_f32(
                     x + off * D, bw.norm1.data, shift1, scale1, y + off * D, cur, D, cfg_.rms_norm_eps, stream, bw.norm1.dtype));
                 if (fused_qkv_) {
                     CMOSS_RETURN_IF_ERROR(run_linear(bw.qkv, y + off * D, qkv, cur, sc, stream));
-                    CMOSS_RETURN_IF_ERROR(sm70::dit_qk_norm_rope_4d_f32(
+                    CMOSS_RETURN_IF_ERROR(cuda_ops::dit_qk_norm_rope_4d_f32(
                         qkv, nullptr, nullptr, nullptr, q + off * D, k + off * D, v + off * D,
                         bw.q_norm.data, bw.k_norm.data, pos_ids + off * 4, cur, cfg_.num_heads, cfg_.head_dim,
                         cfg_.rope_theta, cfg_.rms_norm_eps, stream, rope ? rope + off * 128 : nullptr, bw.q_norm.dtype, bw.k_norm.dtype));
@@ -722,7 +727,7 @@ Status MossDiT::forward(
                     CMOSS_RETURN_IF_ERROR(run_linear(bw.q, y + off * D, qkv, cur, sc, stream));
                     CMOSS_RETURN_IF_ERROR(run_linear(bw.k, y + off * D, qkv + cur * D, cur, sc, stream));
                     CMOSS_RETURN_IF_ERROR(run_linear(bw.v, y + off * D, qkv + 2 * cur * D, cur, sc, stream));
-                    CMOSS_RETURN_IF_ERROR(sm70::dit_qk_norm_rope_4d_f32(
+                    CMOSS_RETURN_IF_ERROR(cuda_ops::dit_qk_norm_rope_4d_f32(
                         nullptr, qkv, qkv + cur * D, qkv + 2 * cur * D, q + off * D, k + off * D, v + off * D,
                         bw.q_norm.data, bw.k_norm.data, pos_ids + off * 4, cur, cfg_.num_heads, cfg_.head_dim,
                         cfg_.rope_theta, cfg_.rms_norm_eps, stream, rope ? rope + off * 128 : nullptr, bw.q_norm.dtype, bw.k_norm.dtype));
@@ -731,11 +736,11 @@ Status MossDiT::forward(
 
             {
                 ScopedNvtxRange attention_range("DiT joint attention");
-                if (flash_packed) {
-                    CMOSS_RETURN_IF_ERROR(sm70::dit_flash_attn_mma884(
+                if (use_flash_attention) {
+                    CMOSS_RETURN_IF_ERROR(flash_attention_(
                         q, k, v, attn_out, flash_packed, flash_maxima, static_cast<int>(S), cfg_.num_heads, stream));
                 } else if (S < 1024) {
-                    CMOSS_RETURN_IF_ERROR(sm70::dit_bidirectional_flash_attn_f32(
+                    CMOSS_RETURN_IF_ERROR(cuda_ops::dit_bidirectional_flash_attn_f32(
                         q, k, v, attn_out, S, cfg_.num_heads, cfg_.head_dim, stream));
                 } else {
                     float* d_q_max = legacy_scales + 0;
@@ -745,25 +750,25 @@ Status MossDiT::forward(
 
                     for (int h = 0; h < cfg_.num_heads; ++h) {
                         const int64_t h_off = static_cast<int64_t>(h) * HD;
-                        CMOSS_RETURN_IF_ERROR(sm70::extract_head_absmax_f32(q, d_q_max, S, D, h_off, HD, stream));
-                        CMOSS_RETURN_IF_ERROR(sm70::extract_head_absmax_f32(k, d_k_max, S, D, h_off, HD, stream));
-                        CMOSS_RETURN_IF_ERROR(sm70::extract_head_absmax_f32(v, d_v_max, S, D, h_off, HD, stream));
-                        CMOSS_RETURN_IF_ERROR(sm70::extract_head_f32_to_f16_scaled(k, legacy_k, d_k_max, S, D, h_off, HD, stream));
-                        CMOSS_RETURN_IF_ERROR(sm70::extract_head_f32_to_f16_scaled(v, legacy_v, d_v_max, S, D, h_off, HD, stream));
+                        CMOSS_RETURN_IF_ERROR(cuda_ops::extract_head_absmax_f32(q, d_q_max, S, D, h_off, HD, stream));
+                        CMOSS_RETURN_IF_ERROR(cuda_ops::extract_head_absmax_f32(k, d_k_max, S, D, h_off, HD, stream));
+                        CMOSS_RETURN_IF_ERROR(cuda_ops::extract_head_absmax_f32(v, d_v_max, S, D, h_off, HD, stream));
+                        CMOSS_RETURN_IF_ERROR(cuda_ops::extract_head_f32_to_f16_scaled(k, legacy_k, d_k_max, S, D, h_off, HD, stream));
+                        CMOSS_RETURN_IF_ERROR(cuda_ops::extract_head_f32_to_f16_scaled(v, legacy_v, d_v_max, S, D, h_off, HD, stream));
 
                         for (int64_t q_off = 0; q_off < S; q_off += B_q) {
                             const int64_t cur_q = std::min(B_q, S - q_off);
-                            CMOSS_RETURN_IF_ERROR(sm70::extract_head_f32_to_f16_scaled(
+                            CMOSS_RETURN_IF_ERROR(cuda_ops::extract_head_f32_to_f16_scaled(
                                 q + q_off * D, legacy_q, d_q_max, cur_q, D, h_off, HD, stream));
                             CMOSS_RETURN_IF_ERROR(gemm_.linear_f16_to_f32(
                                 legacy_q, legacy_k, legacy_scores, cur_q, S, HD,
                                 sc.cublas_ws, sc.cublas_ws_bytes, stream));
-                            CMOSS_RETURN_IF_ERROR(sm70::attn_softmax_scale_to_f16(
+                            CMOSS_RETURN_IF_ERROR(cuda_ops::attn_softmax_scale_to_f16(
                                 legacy_scores, legacy_probs, cur_q, S, base_scale, d_q_max, d_k_max, stream));
                             CMOSS_RETURN_IF_ERROR(gemm_.matmul_f16_to_f32(
                                 legacy_probs, false, legacy_v, false, legacy_out, cur_q, HD, S,
                                 sc.cublas_ws, sc.cublas_ws_bytes, stream));
-                            CMOSS_RETURN_IF_ERROR(sm70::scatter_head_f32_scaled(
+                            CMOSS_RETURN_IF_ERROR(cuda_ops::scatter_head_f32_scaled(
                                 legacy_out, attn_out + q_off * D, d_v_max, cur_q, D, h_off, HD, stream));
                         }
                     }
@@ -771,30 +776,30 @@ Status MossDiT::forward(
 
             }
             CMOSS_RETURN_IF_ERROR(run_linear(bw.o, attn_out, y, S, sc, stream));
-            CMOSS_RETURN_IF_ERROR(sm70::gated_residual_add_f32(x, y, gate1, nullptr, S, D, stream));
+            CMOSS_RETURN_IF_ERROR(cuda_ops::gated_residual_add_f32(x, y, gate1, nullptr, S, D, stream));
 
             for (int64_t off = 0; off < S; off += chunk_S) {
                 const int64_t cur = std::min(chunk_S, S - off);
-                CMOSS_RETURN_IF_ERROR(sm70::modulated_rmsnorm_f32(
+                CMOSS_RETURN_IF_ERROR(cuda_ops::modulated_rmsnorm_f32(
                     x + off * D, bw.norm2.data, shift2, scale2, y + off * D, cur, D, cfg_.rms_norm_eps, stream, bw.norm2.dtype));
                 CMOSS_RETURN_IF_ERROR(run_linear(bw.ffn_up_gate, y + off * D, ffn_buf, cur, sc, stream));
                 if (options_.fuse_situ && bw.ffn_down.bypass_loras.empty()) {
                     CMOSS_RETURN_IF_ERROR(run_linear(bw.ffn_down, ffn_buf, y + off * D, cur, sc, stream, true));
                 } else {
-                    CMOSS_RETURN_IF_ERROR(sm70::dit_situ_f32(ffn_buf, nullptr, ffn_act, cur, F, true, stream));
+                    CMOSS_RETURN_IF_ERROR(cuda_ops::dit_situ_f32(ffn_buf, nullptr, ffn_act, cur, F, true, stream));
                     CMOSS_RETURN_IF_ERROR(run_linear(bw.ffn_down, ffn_act, y + off * D, cur, sc, stream));
                 }
-                CMOSS_RETURN_IF_ERROR(sm70::gated_residual_add_f32(x + off * D, y + off * D, gate2, nullptr, cur, D, stream));
+                CMOSS_RETURN_IF_ERROR(cuda_ops::gated_residual_add_f32(x + off * D, y + off * D, gate2, nullptr, cur, D, stream));
             }
         }
 
         // Output Head (image tokens only)
-        CMOSS_RETURN_IF_ERROR(sm70::modulated_rmsnorm_f32(
+        CMOSS_RETURN_IF_ERROR(cuda_ops::modulated_rmsnorm_f32(
             x, final_norm_video_.data, head_shift, head_scale, y, img_len, D,
             cfg_.rms_norm_eps, stream, final_norm_video_.dtype));
         CMOSS_RETURN_IF_ERROR(run_linear(final_linear_video_, y, lat_nhwc_r.value(), img_len, sc, stream));
 
-        return sm70::nhwc_to_nchw_f32(
+        return cuda_ops::nhwc_to_nchw_f32(
             lat_nhwc_r.value(), io_on_device ? out_velocity_nchw : lat_nchw_r.value(), C, H_lat, W_lat, stream);
     };
 
@@ -810,12 +815,12 @@ Status MossDiT::forward(
             if (error == cudaSuccess && enqueue_status.ok()) {
                 error = cudaGraphInstantiate(&graph->exec, captured, 0);
             }
-            if (captured) cudaGraphDestroy(captured);
+            if (captured) (void)cudaGraphDestroy(captured);
         }
         if (!graph->exec) {
             graph->capture_failed = true;
-            cudaGetLastError();
-            CMOSS_LOG_WARN("DiT CUDA Graph capture fell back to eager: ",
+            (void)cudaGetLastError();
+            CMOSS_LOG_WARN("DiT GPU graph capture fell back to eager: ",
                 enqueue_status.ok() ? cudaGetErrorString(error) : enqueue_status.to_string());
         }
     }

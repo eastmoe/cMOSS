@@ -1,7 +1,7 @@
 #include "cmoss/memory/pinned_pool.hpp"
 #include "cmoss/core/types.hpp"
 
-#include <cuda_runtime.h>
+#include "cmoss/core/gpu_runtime.hpp"
 
 #include <sstream>
 
@@ -47,7 +47,7 @@ Result<PinnedStagingPool> PinnedStagingPool::create(size_t capacity_bytes) {
 
 void PinnedStagingPool::release() {
     if (base_) {
-        cudaFreeHost(base_);
+        (void)cudaFreeHost(base_);
         base_ = nullptr;
     }
     capacity_ = 0;

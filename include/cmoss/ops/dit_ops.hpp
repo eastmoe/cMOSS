@@ -3,13 +3,13 @@
 #include "cmoss/core/status.hpp"
 #include "cmoss/core/types.hpp"
 
-#include <cuda_runtime.h>
+#include "cmoss/core/gpu_runtime.hpp"
 
 #include <cstddef>
 #include <cstdint>
 
 namespace cmoss {
-namespace sm70 {
+namespace cuda_ops {
 
 // Regular Hadamard-256 transform (ConvRot) + per-row dynamic FP16 scaling.
 Status convrot_fwht256_f32_to_f16_scaled(
@@ -123,11 +123,6 @@ Status dit_bidirectional_flash_attn_f32(
     int head_dim,
     cudaStream_t stream);
 
-// head_dim=128. Workspace: 3 * seq * heads * 128 FP16 values and 3 * heads FP32 maxima.
-Status dit_flash_attn_mma884(
-    const float* q, const float* k, const float* v, float* out,
-    void* packed, float* maxima, int seq, int heads, cudaStream_t stream);
-
 Status nchw_to_nhwc_f32(
     const float* src,
     float* dst,
@@ -169,6 +164,15 @@ Status merge_lora_to_f16_weight(
     int64_t rows,
     int64_t cols,
     cudaStream_t stream);
+
+} // namespace cuda_ops
+
+namespace sm70 {
+
+// head_dim=128. Workspace: 3 * seq * heads * 128 FP16 values and 3 * heads FP32 maxima.
+Status dit_flash_attn_mma884(
+    const float* q, const float* k, const float* v, float* out,
+    void* packed, float* maxima, int seq, int heads, cudaStream_t stream);
 
 } // namespace sm70
 } // namespace cmoss

@@ -1,25 +1,29 @@
 #include "cmoss/ops/qwen35_ops.hpp"
 
-#include <cuda_fp16.h>
+#include "cmoss/core/gpu_fp16.hpp"
+#include "warp_shuffle.cuh"
 #include <cmath>
 
 namespace cmoss {
-namespace sm70 {
+namespace cuda_ops {
 
 namespace {
+
+// A separate broadcast slot stays valid while other warps start the next reduction.
+constexpr int kReductionResult = 32;
 
 constexpr float kFp16SafeMax = 16384.0f;
 
 __device__ __forceinline__ float warp_reduce_sum(float val) {
     for (int offset = 16; offset > 0; offset >>= 1) {
-        val += __shfl_down_sync(0xFFFFFFFFu, val, offset);
+        val += warp_shuffle_down(val, offset);
     }
     return val;
 }
 
 __device__ __forceinline__ float warp_reduce_max(float val) {
     for (int offset = 16; offset > 0; offset >>= 1) {
-        val = fmaxf(val, __shfl_down_sync(0xFFFFFFFFu, val, offset));
+        val = fmaxf(val, warp_shuffle_down(val, offset));
     }
     return val;
 }
@@ -33,9 +37,9 @@ __device__ __forceinline__ float block_reduce_sum(float val, float* smem) {
     const int num_warps = blockDim.x >> 5;
     val = (threadIdx.x < num_warps) ? smem[threadIdx.x] : 0.0f;
     if (wid == 0) val = warp_reduce_sum(val);
-    if (threadIdx.x == 0) smem[0] = val;
+    if (threadIdx.x == 0) smem[kReductionResult] = val;
     __syncthreads();
-    return smem[0];
+    return smem[kReductionResult];
 }
 
 __device__ __forceinline__ float block_reduce_max(float val, float* smem) {
@@ -47,9 +51,9 @@ __device__ __forceinline__ float block_reduce_max(float val, float* smem) {
     const int num_warps = blockDim.x >> 5;
     val = (threadIdx.x < num_warps) ? smem[threadIdx.x] : 0.0f;
     if (wid == 0) val = warp_reduce_max(val);
-    if (threadIdx.x == 0) smem[0] = val;
+    if (threadIdx.x == 0) smem[kReductionResult] = val;
     __syncthreads();
-    return smem[0];
+    return smem[kReductionResult];
 }
 
 __global__ void rmsnorm_f32_to_f16_scaled_kernel(
@@ -60,7 +64,7 @@ __global__ void rmsnorm_f32_to_f16_scaled_kernel(
     int64_t cols,
     float eps,
     bool add_one) {
-    __shared__ float smem[32];
+    __shared__ float smem[kReductionResult + 1];
     const int64_t row = blockIdx.x;
     const float* xr = x + row * cols;
     __half* yr = y + row * cols;
@@ -102,7 +106,7 @@ __global__ void rmsnorm_f32_to_f32_kernel(
     int64_t cols,
     float eps,
     bool add_one) {
-    __shared__ float smem[32];
+    __shared__ float smem[kReductionResult + 1];
     const int64_t row = blockIdx.x;
     const float* xr = x + row * cols;
     float* yr = y + row * cols;
@@ -131,7 +135,7 @@ __global__ void to_f16_row_scaled_kernel(
     __half* __restrict__ dst,
     float* __restrict__ row_scales,
     int64_t cols) {
-    __shared__ float smem[32];
+    __shared__ float smem[kReductionResult + 1];
     const int64_t row = blockIdx.x;
     const Source* sr = src + row * cols;
     __half* dr = dst + row * cols;
@@ -158,7 +162,7 @@ __global__ void swiglu_f32_to_f16_scaled_kernel(
     __half* __restrict__ out,
     float* __restrict__ out_row_scales,
     int64_t cols) {
-    __shared__ float smem[32];
+    __shared__ float smem[kReductionResult + 1];
     const int64_t row = blockIdx.x;
     const float in_scale = in_row_scales ? in_row_scales[row] : 1.0f;
     const float* gr = gate + row * cols;
@@ -234,7 +238,7 @@ __global__ void qwen35_qk_norm_partial_rope_kernel(
     int rotary_dim,
     double rope_theta,
     float eps) {
-    __shared__ float smem[32];
+    __shared__ float smem[kReductionResult + 1];
     __shared__ float vec[256];
 
     const int head_idx = blockIdx.x;
@@ -296,7 +300,7 @@ __global__ void qwen35_causal_gqa_gated_attn_kernel(
     int num_q_heads,
     int num_kv_heads,
     int head_dim) {
-    __shared__ float smem[32];
+    __shared__ float smem[kReductionResult + 1];
     const int q_head = blockIdx.x;
     const int64_t q_pos = blockIdx.y;
     const int d = threadIdx.x;
@@ -494,5 +498,5 @@ Status qwen35_causal_gqa_gated_attn_f32(
     return Status::Ok();
 }
 
-} // namespace sm70
+} // namespace cuda_ops
 } // namespace cmoss

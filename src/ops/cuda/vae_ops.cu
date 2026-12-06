@@ -1,33 +1,49 @@
 #include "cmoss/ops/vae_ops.hpp"
 
-#include <cuda_fp16.h>
+#include "cmoss/core/gpu_fp16.hpp"
+#include "warp_shuffle.cuh"
 #include <algorithm>
 #include <cmath>
 
 namespace cmoss {
-namespace sm70 {
+namespace cuda_ops {
 
 namespace {
+
+__device__ void atomic_add_f64(double* address, double value) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 600
+    // Maxwell lacks native FP64 atomics. Compare integer bits so NaN cannot stall the loop.
+    auto* bits = reinterpret_cast<unsigned long long*>(address);
+    unsigned long long old = atomicCAS(bits, 0ULL, 0ULL);
+    unsigned long long assumed;
+    do {
+        assumed = old;
+        old = atomicCAS(bits, assumed, __double_as_longlong(value + __longlong_as_double(assumed)));
+    } while (old != assumed);
+#else
+    atomicAdd(address, value);
+#endif
+}
 
 constexpr float kFp16SafeMax = 16384.0f;
 
 __device__ __forceinline__ float warp_reduce_max(float val) {
     for (int offset = 16; offset > 0; offset >>= 1) {
-        val = fmaxf(val, __shfl_down_sync(0xFFFFFFFFu, val, offset));
+        val = fmaxf(val, warp_shuffle_down(val, offset));
     }
     return val;
 }
 
 __device__ __forceinline__ float warp_reduce_sum_f32(float val) {
     for (int offset = 16; offset > 0; offset >>= 1) {
-        val += __shfl_down_sync(0xFFFFFFFFu, val, offset);
+        val += warp_shuffle_down(val, offset);
     }
     return val;
 }
 
 __device__ __forceinline__ double warp_reduce_sum_f64(double val) {
     for (int offset = 16; offset > 0; offset >>= 1) {
-        val += __shfl_down_sync(0xFFFFFFFFu, val, offset);
+        val += warp_shuffle_down(val, offset);
     }
     return val;
 }
@@ -144,8 +160,8 @@ __global__ void vae_group_norm_stats_kernel(
         bs = warp_reduce_sum_f64(bs);
         bq = warp_reduce_sum_f64(bq);
         if (threadIdx.x == 0) {
-            atomicAdd(&stats_buf[2 * g], bs);
-            atomicAdd(&stats_buf[2 * g + 1], bq);
+            atomic_add_f64(&stats_buf[2 * g], bs);
+            atomic_add_f64(&stats_buf[2 * g + 1], bq);
         }
     }
 }
@@ -352,7 +368,8 @@ __global__ void attn_softmax_scale_kernel(
     float base_scale,
     const float* __restrict__ d_q_max_abs,
     const float* __restrict__ d_k_max_abs) {
-    __shared__ float smem[32];
+    __shared__ float max_smem[32];
+    __shared__ float sum_smem[32];
     const int64_t row = blockIdx.x;
     const float eff_scale = base_scale * scale_from_max_abs(d_q_max_abs) * scale_from_max_abs(d_k_max_abs);
     const float* srow = scores_f32 + row * cols;
@@ -362,13 +379,13 @@ __global__ void attn_softmax_scale_kernel(
     for (int64_t c = threadIdx.x; c < cols; c += blockDim.x) {
         local_max = fmaxf(local_max, srow[c] * eff_scale);
     }
-    const float row_max = block_reduce_max(local_max, smem);
+    const float row_max = block_reduce_max(local_max, max_smem);
 
     float local_sum = 0.0f;
     for (int64_t c = threadIdx.x; c < cols; c += blockDim.x) {
         local_sum += expf(srow[c] * eff_scale - row_max);
     }
-    const float row_sum = block_reduce_sum_f32(local_sum, smem);
+    const float row_sum = block_reduce_sum_f32(local_sum, sum_smem);
     const float inv_sum = 1.0f / fmaxf(row_sum, 1e-20f);
 
     for (int64_t c = threadIdx.x; c < cols; c += blockDim.x) {
@@ -600,5 +617,5 @@ Status scatter_head_f32_scaled(
     return Status::Ok();
 }
 
-} // namespace sm70
+} // namespace cuda_ops
 } // namespace cmoss

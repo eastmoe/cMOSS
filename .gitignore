@@ -8,3 +8,4 @@ outputs/
 *.res
 .vs/
 开发计划书.md
+.venv/

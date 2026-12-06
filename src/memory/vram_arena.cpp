@@ -1,7 +1,7 @@
 #include "cmoss/memory/vram_arena.hpp"
 #include "cmoss/core/types.hpp"
 
-#include <cuda_runtime.h>
+#include "cmoss/core/gpu_runtime.hpp"
 
 #include <sstream>
 #include <utility>
@@ -54,7 +54,7 @@ Result<VramArena> VramArena::create(size_t capacity_bytes) {
     void* ptr = nullptr;
     const cudaError_t err = cudaMalloc(&ptr, capacity_bytes);
     if (err != cudaSuccess) {
-        if (err == cudaErrorMemoryAllocation) cudaGetLastError();
+        if (err == cudaErrorMemoryAllocation) (void)cudaGetLastError();
         std::ostringstream oss;
         oss << "cudaMalloc(" << capacity_bytes << ") failed: " << cudaGetErrorString(err);
         return Status::Error(
@@ -66,7 +66,7 @@ Result<VramArena> VramArena::create(size_t capacity_bytes) {
 
 void VramArena::release() {
     if (base_) {
-        cudaFree(base_);
+        (void)cudaFree(base_);
         base_ = nullptr;
     }
     capacity_ = 0;

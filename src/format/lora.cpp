@@ -2,7 +2,7 @@
 #include "cmoss/core/logger.hpp"
 #include "cmoss/format/safetensors.hpp"
 
-#include <cuda_fp16.h>
+#include "cmoss/core/gpu_fp16.hpp"
 
 #include <cstring>
 #include <bit>

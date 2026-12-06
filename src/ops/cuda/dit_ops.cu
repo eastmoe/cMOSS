@@ -1,17 +1,18 @@
 #include "cmoss/ops/dit_ops.hpp"
 #include "dit_math.cuh"
 
-#include <cuda_fp16.h>
+#include "cmoss/core/gpu_fp16.hpp"
+#include "warp_shuffle.cuh"
 #include <cmath>
 
 namespace cmoss {
-namespace sm70 {
+namespace cuda_ops {
 
 namespace {
 
 __device__ __forceinline__ float warp_reduce_sum(float val) {
     for (int offset = 16; offset > 0; offset >>= 1) {
-        val += __shfl_down_sync(0xFFFFFFFFu, val, offset);
+        val += warp_shuffle_down(val, offset);
     }
     return val;
 }
@@ -268,7 +269,7 @@ __global__ void dit_bidirectional_flash_attn_kernel(
                     dot += q_reg[u] * __half2float(k_smem[r][lane + u * 32]);
                 }
                 dot = warp_reduce_sum(dot);
-                dot = __shfl_sync(0xFFFFFFFFu, dot, 0);
+                dot = warp_shuffle(dot, 0);
 
                 const float m_new = fmaxf(m_i, dot);
                 const float exp_prev = (k_start == 0 && r == 0) ? 0.0f : expf(m_i - m_new);
@@ -567,5 +568,5 @@ Status merge_lora_to_f16_weight(
     return Status::Ok();
 }
 
-} // namespace sm70
+} // namespace cuda_ops
 } // namespace cmoss

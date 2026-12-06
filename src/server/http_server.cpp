@@ -1,6 +1,7 @@
 #include <httplib/httplib.h>
 
 #include "cmoss/server/http_server.hpp"
+#include "cmoss/core/version.hpp"
 #include "cmoss/core/logger.hpp"
 
 #include <algorithm>
@@ -239,7 +240,7 @@ struct HttpServer::Impl {
                 {"hardware", query_hardware_status(jobs.prompt_cache_entries(), jobs.cached_host_model_bytes())},
                 {"job", jobs.active_status_json()},
                 {"server", {
-                    {"version", "M5"},
+                    {"version", cmoss::kVersion},
                     {"host", sys_ctrl.host},
                     {"port", sys_ctrl.port},
                     {"config_path", sys_ctrl.config_path},

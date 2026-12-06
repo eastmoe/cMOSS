@@ -1,6 +1,7 @@
 #include <httplib/httplib.h>
 
 #include "cmoss/core/logger.hpp"
+#include "cmoss/core/version.hpp"
 #include "cmoss/ops/dispatcher.hpp"
 #include "cmoss/server/embedded_assets.hpp"
 #include "cmoss/server/gallery_store.hpp"
@@ -69,7 +70,7 @@ BOOL WINAPI console_ctrl_handler(DWORD ctrl_type) {
 }
 
 void print_usage() {
-    std::cout << "cMOSS Liquid Glass Server\n"
+    std::cout << "cMOSS Liquid Glass Server v" << cmoss::kVersion << "\n"
               << "Usage: cmoss [options]\n"
               << "  --config <path>      INI config path (default: ./config.ini)\n"
               << "  --host <addr>        Override bind address\n"
@@ -230,7 +231,7 @@ int main() {
 
     const std::string url = "http://" + host + ":" + std::to_string(port);
     std::cout << "====================================================\n"
-              << "  cMOSS Liquid Glass Server\n"
+              << "  cMOSS Liquid Glass Server v" << cmoss::kVersion << "\n"
               << "  URL:         " << url << "\n"
               << "  Config INI:  " << srv_cfg.config_path << "\n"
               << "  Web Assets:  " << (assets.has_disk_override() ? ("Disk: " + assets.disk_override_dir()) : "Embedded RT_RCDATA") << "\n"

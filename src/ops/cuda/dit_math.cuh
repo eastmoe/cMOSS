@@ -2,10 +2,10 @@
 
 #include "cmoss/core/types.hpp"
 
-#include <cuda_fp16.h>
+#include "cmoss/core/gpu_fp16.hpp"
 #include <cmath>
 
-namespace cmoss::sm70 {
+namespace cmoss::cuda_ops {
 
 __device__ __forceinline__ float weight_as_f32(const void* data, DType type, int index) {
     if (type == DType::F32) return static_cast<const float*>(data)[index];
@@ -20,4 +20,4 @@ __device__ __forceinline__ float situ(float hidden, float gate) {
     return gate_part * (25.0f * tanhf(hidden * 0.04f));
 }
 
-} // namespace cmoss::sm70
+} // namespace cmoss::cuda_ops

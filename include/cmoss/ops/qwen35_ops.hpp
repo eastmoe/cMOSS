@@ -2,12 +2,12 @@
 
 #include "cmoss/core/status.hpp"
 
-#include <cuda_runtime.h>
+#include "cmoss/core/gpu_runtime.hpp"
 
 #include <cstdint>
 
 namespace cmoss {
-namespace sm70 {
+namespace cuda_ops {
 
 Status rmsnorm_f32_to_f16_scaled(
     const float* x_f32,
@@ -116,7 +116,7 @@ Status deltanet_prep_gates_f32(
     int num_v_heads,
     cudaStream_t stream);
 
-Status deltanet_recurrent_sm70_f32(
+Status deltanet_recurrent_f32(
     const float* mixed_qkv_f32,
     const float* g_f32,
     const float* beta_f32,
@@ -138,5 +138,5 @@ Status deltanet_rmsnorm_gated_f32(
     float eps,
     cudaStream_t stream);
 
-} // namespace sm70
+} // namespace cuda_ops
 } // namespace cmoss

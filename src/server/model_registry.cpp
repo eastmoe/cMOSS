@@ -418,6 +418,7 @@ nlohmann::json query_hardware_status(size_t prompt_cache_entries, size_t cached_
     struct StaticGpuInfo {
         std::string gpu_name = "Unknown GPU";
         std::string backend = "unknown";
+        std::string gpu_arch;
         int sm_major = 0;
         int sm_minor = 0;
         int sm_count = 0;
@@ -431,6 +432,7 @@ nlohmann::json query_hardware_status(size_t prompt_cache_entries, size_t cached_
             const auto& info = disp.value().device_info();
             static_gpu.gpu_name = info.name;
             static_gpu.backend = arch_backend_name(info.backend);
+            static_gpu.gpu_arch = info.gpu_arch;
             static_gpu.sm_major = info.sm_major;
             static_gpu.sm_minor = info.sm_minor;
             static_gpu.sm_count = info.sm_count;
@@ -441,6 +443,7 @@ nlohmann::json query_hardware_status(size_t prompt_cache_entries, size_t cached_
     nlohmann::json hw = {
         {"gpu_name", static_gpu.gpu_name},
         {"backend", static_gpu.backend},
+        {"gpu_arch", static_gpu.gpu_arch},
         {"sm_major", static_gpu.sm_major},
         {"sm_minor", static_gpu.sm_minor},
         {"sm_count", static_gpu.sm_count},

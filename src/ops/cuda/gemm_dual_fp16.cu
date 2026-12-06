@@ -1,7 +1,8 @@
 #include "cmoss/ops/gemm.hpp"
 #include "cmoss/memory/vram_arena.hpp"
 
-#include <cuda_fp16.h>
+#include "cmoss/core/gpu_fp16.hpp"
+#include "warp_shuffle.cuh"
 
 namespace cmoss {
 namespace {
@@ -22,7 +23,7 @@ __global__ void split_rows(
         max_abs = fmaxf(max_abs, fabsf(src[base + c]));
     }
     for (int offset = 16; offset > 0; offset /= 2) {
-        max_abs = fmaxf(max_abs, __shfl_down_sync(0xffffffffu, max_abs, offset));
+        max_abs = fmaxf(max_abs, warp_shuffle_down(max_abs, offset));
     }
     if (lane == 0) partial[warp] = max_abs;
     __syncthreads();

@@ -1,6 +1,8 @@
 #include "cmoss/ops/gemm.hpp"
+#include "cmoss/ops/dispatcher.hpp"
 
-#include <cuda_fp16.h>
+#include <cublasLt.h>
+#include <cublas_v2.h>
 
 #include <mutex>
 #include <sstream>
@@ -40,42 +42,12 @@ std::string cublas_status_str(cublasStatus_t st) {
     return "cublasStatus=" + std::to_string(static_cast<int>(st));
 }
 
-__global__ void f16_to_f32_kernel(const __half* __restrict__ src, float* __restrict__ dst, size_t n) {
-    const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-    if (i < n) {
-        dst[i] = __half2float(src[i]);
-    }
-}
-
-__global__ void f32_to_f16_kernel(const float* __restrict__ src, __half* __restrict__ dst, size_t n) {
-    const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-    if (i < n) dst[i] = __float2half_rn(src[i]);
-}
-
-__device__ __forceinline__ float bf16_bits_to_f32(uint16_t bits) {
-    const uint32_t u = static_cast<uint32_t>(bits) << 16;
-    return __uint_as_float(u);
-}
-
-__global__ void bf16_to_f16_scaled_kernel(const uint16_t* __restrict__ src, __half* __restrict__ dst, float scale, size_t n) {
-    const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-    if (i < n) {
-        dst[i] = __float2half(bf16_bits_to_f32(src[i]) * scale);
-    }
-}
-
-__global__ void bf16_to_f32_kernel(const uint16_t* __restrict__ src, float* __restrict__ dst, size_t n) {
-    const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-    if (i < n) {
-        dst[i] = bf16_bits_to_f32(src[i]);
-    }
-}
-
 } // namespace
 
 struct CublasGemmContext::Impl {
     cublasLtHandle_t lt = nullptr;
     cublasHandle_t blas = nullptr;
+    cublasGemmAlgo_t gemm_algo = CUBLAS_GEMM_DEFAULT;
     mutable std::mutex cache_mutex;
     mutable std::unordered_map<ShapeKey, CachedAlgo, ShapeKeyHash> algo_cache;
 };
@@ -104,8 +76,13 @@ void CublasGemmContext::release() {
 }
 
 Result<CublasGemmContext> CublasGemmContext::create() {
+    auto dispatcher = SMDispatcher::current();
+    if (!dispatcher.ok()) return dispatcher.status();
     CublasGemmContext ctx;
     ctx.impl_ = std::make_unique<Impl>();
+    if (dispatcher.value().device_info().backend == ArchBackend::SM70_VOLTA) {
+        ctx.impl_->gemm_algo = CUBLAS_GEMM_DEFAULT_TENSOR_OP;
+    }
     const cublasStatus_t st_lt = cublasLtCreate(&ctx.impl_->lt);
     if (st_lt != CUBLAS_STATUS_SUCCESS) {
         return Status::Error(st_lt == CUBLAS_STATUS_ALLOC_FAILED ? ErrorCode::OutOfMemory : ErrorCode::CudaError,
@@ -223,16 +200,19 @@ Status CublasGemmContext::linear_f16_to_f32(
             workspace,
             workspace_bytes,
             stream);
-        cleanup();
-        if (st != CUBLAS_STATUS_SUCCESS) {
+        if (st == CUBLAS_STATUS_SUCCESS) {
+            cleanup();
+            return Status::Ok();
+        }
+        if (st != CUBLAS_STATUS_NOT_SUPPORTED && st != CUBLAS_STATUS_ARCH_MISMATCH) {
+            cleanup();
             return Status::Error(ErrorCode::CudaError, "cublasLtMatmul failed: " + cublas_status_str(st));
         }
-        return Status::Ok();
     }
 
     cleanup();
 
-    // Fallback to cublasGemmEx with Tensor Ops
+    // Use cuBLAS when cuBLASLt has no usable algorithm for this shape/device.
     st = cublasSetStream(impl_->blas, stream);
     if (st != CUBLAS_STATUS_SUCCESS) {
         return Status::Error(ErrorCode::CudaError, "cublasSetStream failed: " + cublas_status_str(st));
@@ -250,7 +230,7 @@ Status CublasGemmContext::linear_f16_to_f32(
         &beta,
         y_f32, CUDA_R_32F, static_cast<int>(N),
         CUBLAS_COMPUTE_32F,
-        CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+        impl_->gemm_algo);
     if (st != CUBLAS_STATUS_SUCCESS) {
         return Status::Error(ErrorCode::CudaError, "cublasGemmEx failed: " + cublas_status_str(st));
     }
@@ -352,53 +332,11 @@ Status CublasGemmContext::matmul_f16_to_f32(
         &beta,
         c_f32, CUDA_R_32F, ldc,
         CUBLAS_COMPUTE_32F,
-        CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+        impl_->gemm_algo);
     if (st != CUBLAS_STATUS_SUCCESS) {
         return Status::Error(ErrorCode::CudaError, "cublasGemmEx matmul failed: " + cublas_status_str(st));
     }
     return Status::Ok();
 }
-
-namespace sm70 {
-
-Status f32_to_f16(const float* src_f32, void* dst_f16, size_t n, cudaStream_t stream) {
-    if (n == 0) return Status::Ok();
-    f32_to_f16_kernel<<<static_cast<unsigned>((n + 255) / 256), 256, 0, stream>>>(
-        src_f32, static_cast<__half*>(dst_f16), n);
-    CMOSS_CHECK_CUDA(cudaGetLastError());
-    return Status::Ok();
-}
-
-Status f16_to_f32(const void* src_f16, float* dst_f32, size_t n, cudaStream_t stream) {
-    if (n == 0) return Status::Ok();
-    constexpr int kThreads = 256;
-    const int blocks = static_cast<int>((n + kThreads - 1) / kThreads);
-    f16_to_f32_kernel<<<blocks, kThreads, 0, stream>>>(
-        static_cast<const __half*>(src_f16), dst_f32, n);
-    CMOSS_CHECK_CUDA(cudaGetLastError());
-    return Status::Ok();
-}
-
-Status bf16_to_f16_scaled(const void* src_bf16, void* dst_f16, float scale, size_t n, cudaStream_t stream) {
-    if (n == 0) return Status::Ok();
-    constexpr int kThreads = 256;
-    const int blocks = static_cast<int>((n + kThreads - 1) / kThreads);
-    bf16_to_f16_scaled_kernel<<<blocks, kThreads, 0, stream>>>(
-        static_cast<const uint16_t*>(src_bf16), static_cast<__half*>(dst_f16), scale, n);
-    CMOSS_CHECK_CUDA(cudaGetLastError());
-    return Status::Ok();
-}
-
-Status bf16_to_f32(const void* src_bf16, float* dst_f32, size_t n, cudaStream_t stream) {
-    if (n == 0) return Status::Ok();
-    constexpr int kThreads = 256;
-    const int blocks = static_cast<int>((n + kThreads - 1) / kThreads);
-    bf16_to_f32_kernel<<<blocks, kThreads, 0, stream>>>(
-        static_cast<const uint16_t*>(src_bf16), dst_f32, n);
-    CMOSS_CHECK_CUDA(cudaGetLastError());
-    return Status::Ok();
-}
-
-} // namespace sm70
 
 } // namespace cmoss

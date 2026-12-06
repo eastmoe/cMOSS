@@ -2,9 +2,7 @@
 
 #include "cmoss/core/status.hpp"
 
-#include <cublasLt.h>
-#include <cublas_v2.h>
-#include <cuda_runtime.h>
+#include "cmoss/core/gpu_runtime.hpp"
 
 #include <cstddef>
 #include <cstdint>
@@ -80,13 +78,13 @@ private:
     std::unique_ptr<Impl> impl_;
 };
 
-namespace sm70 {
+namespace cuda_ops {
 
 Status f16_to_f32(const void* src_f16, float* dst_f32, size_t n, cudaStream_t stream);
 Status f32_to_f16(const float* src_f32, void* dst_f16, size_t n, cudaStream_t stream);
 Status bf16_to_f16_scaled(const void* src_bf16, void* dst_f16, float scale, size_t n, cudaStream_t stream);
 Status bf16_to_f32(const void* src_bf16, float* dst_f32, size_t n, cudaStream_t stream);
 
-} // namespace sm70
+} // namespace cuda_ops
 
 } // namespace cmoss

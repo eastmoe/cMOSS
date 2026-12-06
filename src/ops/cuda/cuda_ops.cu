@@ -1,10 +1,10 @@
 #include "cmoss/ops/dispatcher.hpp"
 
-#include <cuda_fp16.h>
-#include <cuda_runtime.h>
+#include "cmoss/core/gpu_fp16.hpp"
+#include "cmoss/core/gpu_runtime.hpp"
 
 namespace cmoss {
-namespace sm70 {
+namespace cuda_ops {
 
 namespace {
 
@@ -30,12 +30,12 @@ __global__ void fp16_fma_smoke_kernel(
     }
 }
 
-Status sm70_fill_zero(void* ptr, size_t bytes, cudaStream_t stream) {
+Status fill_zero(void* ptr, size_t bytes, cudaStream_t stream) {
     CMOSS_CHECK_CUDA(cudaMemsetAsync(ptr, 0, bytes, stream));
     return Status::Ok();
 }
 
-Status sm70_saxpy_f32(float a, const float* x, const float* y, float* out, size_t n, cudaStream_t stream) {
+Status saxpy_f32(float a, const float* x, const float* y, float* out, size_t n, cudaStream_t stream) {
     if (n == 0) return Status::Ok();
     constexpr int kThreads = 256;
     const int blocks = static_cast<int>((n + kThreads - 1) / kThreads);
@@ -44,7 +44,7 @@ Status sm70_saxpy_f32(float a, const float* x, const float* y, float* out, size_
     return Status::Ok();
 }
 
-Status sm70_fp16_fma_smoke(const void* a_fp16, const void* b_fp16, const void* c_fp16, float* out_f32, size_t n, cudaStream_t stream) {
+Status fp16_fma_smoke(const void* a_fp16, const void* b_fp16, const void* c_fp16, float* out_f32, size_t n, cudaStream_t stream) {
     if (n == 0) return Status::Ok();
     constexpr int kThreads = 256;
     const int blocks = static_cast<int>((n + kThreads - 1) / kThreads);
@@ -63,13 +63,13 @@ Status sm70_fp16_fma_smoke(const void* a_fp16, const void* b_fp16, const void* c
 const OpTable& get_op_table() {
     static const OpTable tbl = [] {
         OpTable t;
-        t.fill_zero = &sm70_fill_zero;
-        t.saxpy_f32 = &sm70_saxpy_f32;
-        t.fp16_fma_smoke = &sm70_fp16_fma_smoke;
+        t.fill_zero = &fill_zero;
+        t.saxpy_f32 = &saxpy_f32;
+        t.fp16_fma_smoke = &fp16_fma_smoke;
         return t;
     }();
     return tbl;
 }
 
-} // namespace sm70
+} // namespace cuda_ops
 } // namespace cmoss

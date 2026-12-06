@@ -6,7 +6,7 @@
 #include "cmoss/memory/vram_arena.hpp"
 #include "cmoss/ops/gemm.hpp"
 
-#include <cuda_runtime.h>
+#include "cmoss/core/gpu_runtime.hpp"
 
 #include <cstddef>
 #include <cstdint>

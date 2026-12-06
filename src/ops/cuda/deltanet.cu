@@ -1,9 +1,10 @@
 #include "cmoss/ops/qwen35_ops.hpp"
 
-#include <cuda_fp16.h>
+#include "cmoss/core/gpu_fp16.hpp"
+#include "warp_shuffle.cuh"
 
 namespace cmoss {
-namespace sm70 {
+namespace cuda_ops {
 
 namespace {
 
@@ -58,7 +59,7 @@ __global__ void deltanet_prep_gates_kernel(
 // Grid: (4, num_v_heads), Block: (32, 4) -> 128 threads
 // Each block owns one value head and a 32-col tile of value_dim (head_dim == 128).
 // Each thread holds 32 rows of S_reg[d_k, v_col] in FP32 registers.
-__global__ void deltanet_recurrent_sm70_kernel(
+__global__ void deltanet_recurrent_kernel(
     const float* __restrict__ mixed_qkv,
     const float* __restrict__ g,
     const float* __restrict__ beta,
@@ -72,6 +73,7 @@ __global__ void deltanet_recurrent_sm70_kernel(
     __shared__ float v_smem[32];
     __shared__ float red[4][32];
     __shared__ float norm_red[4];
+    __shared__ float q_inv_norm;
 
     const int v_tile = blockIdx.x;
     const int v_head = blockIdx.y;
@@ -99,19 +101,19 @@ __global__ void deltanet_recurrent_sm70_kernel(
 
         // L2-normalize Q across 128 dims
         float q_sq = q_raw * q_raw;
-        for (int off = 16; off > 0; off >>= 1) q_sq += __shfl_down_sync(0xFFFFFFFFu, q_sq, off);
+        for (int off = 16; off > 0; off >>= 1) q_sq += warp_shuffle_down(q_sq, off);
         if (tx == 0) norm_red[ty] = q_sq;
         __syncthreads();
         if (tid == 0) {
             const float tot = norm_red[0] + norm_red[1] + norm_red[2] + norm_red[3];
-            norm_red[0] = rsqrtf(fmaxf(tot, 1e-12f)) * q_scale;
+            q_inv_norm = rsqrtf(fmaxf(tot, 1e-12f)) * q_scale;
         }
         __syncthreads();
-        q_smem[tid] = q_raw * norm_red[0];
+        q_smem[tid] = q_raw * q_inv_norm;
 
         // L2-normalize K across 128 dims
         float k_sq = k_raw * k_raw;
-        for (int off = 16; off > 0; off >>= 1) k_sq += __shfl_down_sync(0xFFFFFFFFu, k_sq, off);
+        for (int off = 16; off > 0; off >>= 1) k_sq += warp_shuffle_down(k_sq, off);
         if (tx == 0) norm_red[ty] = k_sq;
         __syncthreads();
         if (tid == 0) {
@@ -143,11 +145,11 @@ __global__ void deltanet_recurrent_sm70_kernel(
 
         if (ty == 0) {
             const float kv_mem = red[0][tx] + red[1][tx] + red[2][tx] + red[3][tx];
-            red[0][tx] = (v_smem[tx] - kv_mem) * b_val;
+            v_smem[tx] = (v_smem[tx] - kv_mem) * b_val;
         }
         __syncthreads();
 
-        const float delta = red[0][tx];
+        const float delta = v_smem[tx];
         float out_part = 0.0f;
         #pragma unroll
         for (int r = 0; r < 32; ++r) {
@@ -185,7 +187,7 @@ __global__ void deltanet_rmsnorm_gated_kernel(
     const float x_val = core_out[idx];
 
     float sq = x_val * x_val;
-    for (int off = 16; off > 0; off >>= 1) sq += __shfl_down_sync(0xFFFFFFFFu, sq, off);
+    for (int off = 16; off > 0; off >>= 1) sq += warp_shuffle_down(sq, off);
     const int lane = d & 31;
     const int wid = d >> 5;
     if (lane == 0) smem[wid] = sq;
@@ -243,7 +245,7 @@ Status deltanet_prep_gates_f32(
     return Status::Ok();
 }
 
-Status deltanet_recurrent_sm70_f32(
+Status deltanet_recurrent_f32(
     const float* mixed_qkv_f32,
     const float* g_f32,
     const float* beta_f32,
@@ -255,11 +257,11 @@ Status deltanet_recurrent_sm70_f32(
     cudaStream_t stream) {
     if (seq_len <= 0) return Status::Ok();
     if (head_dim != 128) {
-        return Status::Error(ErrorCode::InvalidArgument, "deltanet_recurrent_sm70_f32 requires head_dim == 128");
+        return Status::Error(ErrorCode::InvalidArgument, "deltanet_recurrent_f32 requires head_dim == 128");
     }
     dim3 grid(4, static_cast<unsigned int>(num_v_heads));
     dim3 block(32, 4);
-    deltanet_recurrent_sm70_kernel<<<grid, block, 0, stream>>>(
+    deltanet_recurrent_kernel<<<grid, block, 0, stream>>>(
         mixed_qkv_f32, g_f32, beta_f32, out_f32,
         seq_len, num_k_heads, num_v_heads, head_dim);
     CMOSS_CHECK_CUDA(cudaGetLastError());
@@ -287,5 +289,5 @@ Status deltanet_rmsnorm_gated_f32(
     return Status::Ok();
 }
 
-} // namespace sm70
+} // namespace cuda_ops
 } // namespace cmoss

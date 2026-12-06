@@ -8,7 +8,7 @@
 #include "cmoss/models/qwen35_tokenizer.hpp"
 #include "cmoss/ops/gemm.hpp"
 
-#include <cuda_runtime.h>
+#include "cmoss/core/gpu_runtime.hpp"
 
 #include <cstdint>
 #include <string>

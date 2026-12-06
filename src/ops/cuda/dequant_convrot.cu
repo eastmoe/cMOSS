@@ -1,11 +1,12 @@
 #include "cmoss/ops/dit_ops.hpp"
 #include "dit_math.cuh"
 
-#include <cuda_fp16.h>
+#include "cmoss/core/gpu_fp16.hpp"
+#include "warp_shuffle.cuh"
 #include <cmath>
 
 namespace cmoss {
-namespace sm70 {
+namespace cuda_ops {
 
 namespace {
 
@@ -13,7 +14,7 @@ constexpr float kFp16SafeMax = 16384.0f;
 
 __device__ __forceinline__ float warp_reduce_max(float val) {
     for (int offset = 16; offset > 0; offset >>= 1) {
-        val = fmaxf(val, __shfl_down_sync(0xFFFFFFFFu, val, offset));
+        val = fmaxf(val, warp_shuffle_down(val, offset));
     }
     return val;
 }
@@ -33,9 +34,9 @@ __device__ __forceinline__ float block_reduce_max_256(float val, float* smem_red
 
 template<int Stride>
 __device__ __forceinline__ float radix4_shuffle(float v) {
-    const float a = __shfl_xor_sync(0xffffffffu, v, Stride);
-    const float b = __shfl_xor_sync(0xffffffffu, v, 2 * Stride);
-    const float c = __shfl_xor_sync(0xffffffffu, v, 3 * Stride);
+    const float a = warp_shuffle_xor(v, Stride);
+    const float b = warp_shuffle_xor(v, 2 * Stride);
+    const float c = warp_shuffle_xor(v, 3 * Stride);
     return 0.5f * ((v + a) + (b + c)) - c;
 }
 
@@ -46,8 +47,8 @@ __device__ __forceinline__ void convrot256(float (&v)[8]) {
     }
     #pragma unroll
     for (int i = 0; i < 8; i += 2) {
-        const float a = __shfl_xor_sync(0xffffffffu, v[i], 16);
-        const float b = __shfl_xor_sync(0xffffffffu, v[i + 1], 16);
+        const float a = warp_shuffle_xor(v[i], 16);
+        const float b = warp_shuffle_xor(v[i + 1], 16);
         const float sum = 0.5f * ((v[i] + a) + (v[i + 1] + b));
         v[i] = sum - b;
         v[i + 1] = sum - a;
@@ -268,5 +269,5 @@ Status scale_rows_cols_f32(
     return Status::Ok();
 }
 
-} // namespace sm70
+} // namespace cuda_ops
 } // namespace cmoss

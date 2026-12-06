@@ -2,12 +2,12 @@
 
 #include "cmoss/core/status.hpp"
 
-#include <cuda_runtime.h>
+#include "cmoss/core/gpu_runtime.hpp"
 
 #include <cstdint>
 
 namespace cmoss {
-namespace sm70 {
+namespace cuda_ops {
 
 // BN denormalization + 2x2 spatial unpatchify from NCHW [128, H_lat, W_lat] to NHWC [2*H_lat, 2*W_lat, 32].
 Status vae_bn_unpatchify_to_nhwc_f32(
@@ -120,5 +120,5 @@ Status scatter_head_f32_scaled(
     int64_t head_dim,
     cudaStream_t stream);
 
-} // namespace sm70
+} // namespace cuda_ops
 } // namespace cmoss

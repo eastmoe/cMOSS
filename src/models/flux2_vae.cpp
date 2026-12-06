@@ -5,7 +5,7 @@
 #include "cmoss/ops/qwen35_ops.hpp"
 #include "cmoss/ops/vae_ops.hpp"
 
-#include <cuda_fp16.h>
+#include "cmoss/core/gpu_fp16.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -316,7 +316,7 @@ Status Flux2VaeDecoder::run_conv3x3(
         auto w = arena.allocate_scratch(static_cast<size_t>(C_out * K) * sizeof(uint16_t), 256);
         if (!w.ok()) return w.status();
         weight_f16 = w.value();
-        CMOSS_RETURN_IF_ERROR(sm70::f32_to_f16(conv.weight_f32, weight_f16, static_cast<size_t>(C_out * K), stream));
+        CMOSS_RETURN_IF_ERROR(cuda_ops::f32_to_f16(conv.weight_f32, weight_f16, static_cast<size_t>(C_out * K), stream));
     }
 
     for (int64_t row_start = 0; row_start < H_out; row_start += strip_h) {
@@ -326,7 +326,7 @@ Status Flux2VaeDecoder::run_conv3x3(
         const float* res_strip = residual_nhwc ? (residual_nhwc + row_start * W_out * C_out) : nullptr;
 
         if (use_f32) {
-            CMOSS_RETURN_IF_ERROR(sm70::vae_im2col_3x3_nhwc_f32(
+            CMOSS_RETURN_IF_ERROR(cuda_ops::vae_im2col_3x3_nhwc_f32(
                 x_nhwc, static_cast<float*>(col_r.value()), H_in, W_in, C_in, row_start, cur_h, upsample_2x, stream));
             const float* col = static_cast<const float*>(col_r.value());
             if (use_dual) {
@@ -335,14 +335,14 @@ Status Flux2VaeDecoder::run_conv3x3(
             } else {
                 CMOSS_RETURN_IF_ERROR(gemm_.linear_f32(col, conv.weight_f32, y_strip, M_strip, C_out, K, stream));
             }
-            CMOSS_RETURN_IF_ERROR(sm70::vae_rescale_bias_residual_f32(
+            CMOSS_RETURN_IF_ERROR(cuda_ops::vae_rescale_bias_residual_f32(
                 y_strip, nullptr, conv.bias_f32, res_strip, M_strip, C_out, stream));
         } else {
-            CMOSS_RETURN_IF_ERROR(sm70::vae_im2col_3x3_nhwc_to_f16_scaled(
+            CMOSS_RETURN_IF_ERROR(cuda_ops::vae_im2col_3x3_nhwc_to_f16_scaled(
                 x_nhwc, col_r.value(), row_scales, H_in, W_in, C_in, row_start, cur_h, upsample_2x, stream));
             CMOSS_RETURN_IF_ERROR(gemm_.linear_f16_to_f32(
                 col_r.value(), weight_f16, y_strip, M_strip, C_out, K, cublas_ws, cublas_ws_bytes, stream));
-            CMOSS_RETURN_IF_ERROR(sm70::vae_rescale_bias_residual_f32(
+            CMOSS_RETURN_IF_ERROR(cuda_ops::vae_rescale_bias_residual_f32(
                 y_strip, row_scales, conv.bias_f32, res_strip, M_strip, C_out, stream));
         }
     }
@@ -363,7 +363,7 @@ Status Flux2VaeDecoder::run_conv1x1(
     const int64_t C_out = conv.out_channels;
     if (conv.sensitive || precision_ == VaePrecision::Float32) {
         CMOSS_RETURN_IF_ERROR(gemm_.linear_f32(x_nhwc, conv.weight_f32, y_nhwc, num_pixels, C_out, C_in, stream));
-        CMOSS_RETURN_IF_ERROR(sm70::vae_rescale_bias_residual_f32(
+        CMOSS_RETURN_IF_ERROR(cuda_ops::vae_rescale_bias_residual_f32(
             y_nhwc, nullptr, conv.bias_f32, residual_nhwc, num_pixels, C_out, stream));
         return Status::Ok();
     }
@@ -377,12 +377,12 @@ Status Flux2VaeDecoder::run_conv1x1(
                 x_nhwc + off * C_in, conv.weight_f32, y_nhwc + off * C_out,
                 cur, C_out, C_in, arena, cublas_ws, cublas_ws_bytes, stream));
         }
-        return sm70::vae_rescale_bias_residual_f32(
+        return cuda_ops::vae_rescale_bias_residual_f32(
             y_nhwc, nullptr, conv.bias_f32, residual_nhwc, num_pixels, C_out, stream);
     }
     auto weight = arena.allocate_scratch(static_cast<size_t>(C_out * C_in) * sizeof(uint16_t), 256);
     if (!weight.ok()) return weight.status();
-    CMOSS_RETURN_IF_ERROR(sm70::f32_to_f16(conv.weight_f32, weight.value(), static_cast<size_t>(C_out * C_in), stream));
+    CMOSS_RETURN_IF_ERROR(cuda_ops::f32_to_f16(conv.weight_f32, weight.value(), static_cast<size_t>(C_out * C_in), stream));
     auto act_r = arena.allocate_scratch(static_cast<size_t>(chunk_px * C_in) * sizeof(uint16_t), 256);
     auto rs_r = arena.allocate_scratch(static_cast<size_t>(chunk_px) * sizeof(float), 256);
     if (!act_r.ok() || !rs_r.ok()) return Status::Error(ErrorCode::OutOfMemory, "VAE conv1x1 scratch OOM");
@@ -393,10 +393,10 @@ Status Flux2VaeDecoder::run_conv1x1(
         const float* x_c = x_nhwc + off * C_in;
         float* y_c = y_nhwc + off * C_out;
         const float* res_c = residual_nhwc ? (residual_nhwc + off * C_out) : nullptr;
-        CMOSS_RETURN_IF_ERROR(sm70::f32_to_f16_row_scaled(x_c, act_r.value(), row_scales, cur, C_in, stream));
+        CMOSS_RETURN_IF_ERROR(cuda_ops::f32_to_f16_row_scaled(x_c, act_r.value(), row_scales, cur, C_in, stream));
         CMOSS_RETURN_IF_ERROR(gemm_.linear_f16_to_f32(
             act_r.value(), weight.value(), y_c, cur, C_out, C_in, cublas_ws, cublas_ws_bytes, stream));
-        CMOSS_RETURN_IF_ERROR(sm70::vae_rescale_bias_residual_f32(
+        CMOSS_RETURN_IF_ERROR(cuda_ops::vae_rescale_bias_residual_f32(
             y_c, row_scales, conv.bias_f32, res_c, cur, C_out, stream));
     }
     return Status::Ok();
@@ -429,7 +429,7 @@ Status Flux2VaeDecoder::run_resnet(
         auto gn1_r = arena.allocate_scratch(static_cast<size_t>(HW * C_in) * sizeof(float), 256);
         if (!gn1_r.ok()) return gn1_r.status();
         float* gn1 = static_cast<float*>(gn1_r.value());
-        CMOSS_RETURN_IF_ERROR(sm70::vae_group_norm_nhwc_f32(
+        CMOSS_RETURN_IF_ERROR(cuda_ops::vae_group_norm_nhwc_f32(
             x_nhwc, rb.norm1.weight, rb.norm1.bias, gn1, stats_buf, H, W, C_in, 32, kGroupNormEps, true, stream));
         CMOSS_RETURN_IF_ERROR(run_conv3x3(rb.conv1, gn1, h, nullptr, H, W, false, cublas_ws, cublas_ws_bytes, arena, stream));
     }
@@ -444,7 +444,7 @@ Status Flux2VaeDecoder::run_resnet(
     auto gn2_r = arena.allocate_scratch(static_cast<size_t>(HW * C_out) * sizeof(float), 256);
     if (!gn2_r.ok()) return gn2_r.status();
     float* gn2 = static_cast<float*>(gn2_r.value());
-    CMOSS_RETURN_IF_ERROR(sm70::vae_group_norm_nhwc_f32(
+    CMOSS_RETURN_IF_ERROR(cuda_ops::vae_group_norm_nhwc_f32(
         h, rb.norm2.weight, rb.norm2.bias, gn2, stats_buf, H, W, C_out, 32, kGroupNormEps, true, stream));
     CMOSS_RETURN_IF_ERROR(run_conv3x3(rb.conv2, gn2, h, out_nhwc, H, W, false, cublas_ws, cublas_ws_bytes, arena, stream));
     CMOSS_CHECK_CUDA(cudaMemcpyAsync(
@@ -478,7 +478,7 @@ Status Flux2VaeDecoder::run_mid_attn(
     float* k = static_cast<float*>(k_r.value());
     float* v = static_cast<float*>(v_r.value());
 
-    CMOSS_RETURN_IF_ERROR(sm70::vae_group_norm_nhwc_f32(
+    CMOSS_RETURN_IF_ERROR(cuda_ops::vae_group_norm_nhwc_f32(
         x_nhwc, attn.norm.weight, attn.norm.bias, h_norm, stats_buf, H, W, C, 32, kGroupNormEps, false, stream));
     CMOSS_RETURN_IF_ERROR(run_conv1x1(attn.q, h_norm, q, nullptr, S, cublas_ws, cublas_ws_bytes, arena, stream));
     CMOSS_RETURN_IF_ERROR(run_conv1x1(attn.k, h_norm, k, nullptr, S, cublas_ws, cublas_ws_bytes, arena, stream));
@@ -496,7 +496,7 @@ Status Flux2VaeDecoder::run_mid_attn(
         for (int64_t off = 0; off < S; off += B_q) {
             const int64_t cur = std::min(B_q, S - off);
             CMOSS_RETURN_IF_ERROR(gemm_.linear_f32(q + off * C, k, scores, cur, S, C, stream));
-            CMOSS_RETURN_IF_ERROR(sm70::attn_softmax_f32_inplace(scores, cur, S, base_scale, stream));
+            CMOSS_RETURN_IF_ERROR(cuda_ops::attn_softmax_f32_inplace(scores, cur, S, base_scale, stream));
             CMOSS_RETURN_IF_ERROR(gemm_.matmul_f32(scores, v, false, attn_out + off * C, cur, C, S, stream));
         }
     } else {
@@ -515,26 +515,26 @@ Status Flux2VaeDecoder::run_mid_attn(
         float* d_k_max = static_cast<float*>(scales_r.value()) + 1;
         float* d_v_max = static_cast<float*>(scales_r.value()) + 2;
 
-        CMOSS_RETURN_IF_ERROR(sm70::extract_head_absmax_f32(q, d_q_max, S, C, 0, C, stream));
-        CMOSS_RETURN_IF_ERROR(sm70::extract_head_absmax_f32(k, d_k_max, S, C, 0, C, stream));
-        CMOSS_RETURN_IF_ERROR(sm70::extract_head_absmax_f32(v, d_v_max, S, C, 0, C, stream));
+        CMOSS_RETURN_IF_ERROR(cuda_ops::extract_head_absmax_f32(q, d_q_max, S, C, 0, C, stream));
+        CMOSS_RETURN_IF_ERROR(cuda_ops::extract_head_absmax_f32(k, d_k_max, S, C, 0, C, stream));
+        CMOSS_RETURN_IF_ERROR(cuda_ops::extract_head_absmax_f32(v, d_v_max, S, C, 0, C, stream));
 
-        CMOSS_RETURN_IF_ERROR(sm70::extract_head_f32_to_f16_scaled(k, k_f16_r.value(), d_k_max, S, C, 0, C, stream));
-        CMOSS_RETURN_IF_ERROR(sm70::extract_head_f32_to_f16_scaled(v, v_f16_r.value(), d_v_max, S, C, 0, C, stream));
+        CMOSS_RETURN_IF_ERROR(cuda_ops::extract_head_f32_to_f16_scaled(k, k_f16_r.value(), d_k_max, S, C, 0, C, stream));
+        CMOSS_RETURN_IF_ERROR(cuda_ops::extract_head_f32_to_f16_scaled(v, v_f16_r.value(), d_v_max, S, C, 0, C, stream));
 
         float* out_c = static_cast<float*>(out_c_r.value());
 
         for (int64_t q_off = 0; q_off < S; q_off += B_q) {
             const int64_t cur_q = std::min(B_q, S - q_off);
-            CMOSS_RETURN_IF_ERROR(sm70::extract_head_f32_to_f16_scaled(
+            CMOSS_RETURN_IF_ERROR(cuda_ops::extract_head_f32_to_f16_scaled(
                 q + q_off * C, q_f16_r.value(), d_q_max, cur_q, C, 0, C, stream));
             CMOSS_RETURN_IF_ERROR(gemm_.linear_f16_to_f32(
                 q_f16_r.value(), k_f16_r.value(), scores, cur_q, S, C, cublas_ws, cublas_ws_bytes, stream));
-            CMOSS_RETURN_IF_ERROR(sm70::attn_softmax_scale_to_f16(
+            CMOSS_RETURN_IF_ERROR(cuda_ops::attn_softmax_scale_to_f16(
                 scores, probs_r.value(), cur_q, S, base_scale, d_q_max, d_k_max, stream));
             CMOSS_RETURN_IF_ERROR(gemm_.matmul_f16_to_f32(
                 probs_r.value(), false, v_f16_r.value(), false, out_c, cur_q, C, S, cublas_ws, cublas_ws_bytes, stream));
-            CMOSS_RETURN_IF_ERROR(sm70::scatter_head_f32_scaled(
+            CMOSS_RETURN_IF_ERROR(cuda_ops::scatter_head_f32_scaled(
                 out_c, attn_out + q_off * C, d_v_max, cur_q, C, 0, C, stream));
         }
     }
@@ -581,7 +581,7 @@ Status Flux2VaeDecoder::decode_tile_raw_f32(
         auto d_unpatch_r = arena.allocate_scratch(static_cast<size_t>(H * W * 32) * sizeof(float), 256);
         if (!d_lat_r.ok() || !d_unpatch_r.ok()) return Status::Error(ErrorCode::OutOfMemory, "VAE input scratch OOM");
         CMOSS_CHECK_CUDA(cudaMemcpyAsync(d_lat_r.value(), tile_latent_nchw_host, lat_bytes, cudaMemcpyHostToDevice, stream));
-        CMOSS_RETURN_IF_ERROR(sm70::vae_bn_unpatchify_to_nhwc_f32(
+        CMOSS_RETURN_IF_ERROR(cuda_ops::vae_bn_unpatchify_to_nhwc_f32(
             static_cast<const float*>(d_lat_r.value()), bn_mean_, bn_var_, bn_eps_,
             static_cast<float*>(d_unpatch_r.value()), H_lat, W_lat, stream));
         CMOSS_RETURN_IF_ERROR(run_conv1x1(
@@ -633,7 +633,7 @@ Status Flux2VaeDecoder::decode_tile_raw_f32(
     auto gn_out_r = arena.allocate_scratch(static_cast<size_t>(H * W * C) * sizeof(float), 256);
     auto rgb_r = arena.allocate_scratch(static_cast<size_t>(H * W * 3) * sizeof(float), 256);
     if (!gn_out_r.ok() || !rgb_r.ok()) return Status::Error(ErrorCode::OutOfMemory, "VAE output scratch OOM");
-    CMOSS_RETURN_IF_ERROR(sm70::vae_group_norm_nhwc_f32(
+    CMOSS_RETURN_IF_ERROR(cuda_ops::vae_group_norm_nhwc_f32(
         cur, norm_out_.weight, norm_out_.bias, static_cast<float*>(gn_out_r.value()),
         stats_buf, H, W, C, 32, kGroupNormEps, true, stream));
     CMOSS_RETURN_IF_ERROR(run_conv3x3(

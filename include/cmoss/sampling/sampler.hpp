@@ -4,7 +4,7 @@
 #include "cmoss/models/moss_dit.hpp"
 #include "cmoss/sampling/scheduler.hpp"
 
-#include <cuda_runtime.h>
+#include "cmoss/core/gpu_runtime.hpp"
 
 #include <cstdint>
 #include <functional>

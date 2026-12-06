@@ -70,7 +70,7 @@ Result<const void*> upload_as_f16(
 
     CMOSS_RETURN_IF_ERROR(upload_chunked_to_gpu(reader.tensor_data(*desc), bytes, dst, staging, stream));
     if (desc->dtype == DType::BF16) {
-        CMOSS_RETURN_IF_ERROR(sm70::bf16_to_f16_scaled(dst, dst, 1.0f, static_cast<size_t>(desc->numel()), stream));
+        CMOSS_RETURN_IF_ERROR(cuda_ops::bf16_to_f16_scaled(dst, dst, 1.0f, static_cast<size_t>(desc->numel()), stream));
         CMOSS_CHECK_CUDA(cudaStreamSynchronize(stream));
     }
 
@@ -113,9 +113,9 @@ Result<const float*> upload_as_f32(
         if (!tmp_res.ok()) return tmp_res.status();
         CMOSS_RETURN_IF_ERROR(upload_chunked_to_gpu(reader.tensor_data(*desc), src_bytes, tmp_res.value(), staging, stream));
         if (desc->dtype == DType::F16) {
-            CMOSS_RETURN_IF_ERROR(sm70::f16_to_f32(tmp_res.value(), dst, numel, stream));
+            CMOSS_RETURN_IF_ERROR(cuda_ops::f16_to_f32(tmp_res.value(), dst, numel, stream));
         } else {
-            CMOSS_RETURN_IF_ERROR(sm70::bf16_to_f32(tmp_res.value(), dst, numel, stream));
+            CMOSS_RETURN_IF_ERROR(cuda_ops::bf16_to_f32(tmp_res.value(), dst, numel, stream));
         }
         CMOSS_CHECK_CUDA(cudaStreamSynchronize(stream));
     } else {
@@ -336,12 +336,12 @@ Status Qwen35Encoder::encode_tokens(
                     row_bytes);
     }
     CMOSS_CHECK_CUDA(cudaMemcpyAsync(norm_f16, dst_host, static_cast<size_t>(L) * row_bytes, cudaMemcpyHostToDevice, stream));
-    CMOSS_RETURN_IF_ERROR(sm70::f16_to_f32(norm_f16, x_f32, static_cast<size_t>(L * H), stream));
+    CMOSS_RETURN_IF_ERROR(cuda_ops::f16_to_f32(norm_f16, x_f32, static_cast<size_t>(L * H), stream));
 
     for (int layer_idx = 0; layer_idx < cfg_.num_hidden_layers; ++layer_idx) {
         const LayerWeights& lw = layers_[static_cast<size_t>(layer_idx)];
 
-        CMOSS_RETURN_IF_ERROR(sm70::rmsnorm_f32_to_f16_scaled(
+        CMOSS_RETURN_IF_ERROR(cuda_ops::rmsnorm_f32_to_f16_scaled(
             x_f32, lw.input_layernorm, norm_f16, row_scales, L, H, cfg_.rms_norm_eps, true, stream));
 
         if (lw.is_full_attention) {
@@ -352,25 +352,25 @@ Status Qwen35Encoder::encode_tokens(
             CMOSS_RETURN_IF_ERROR(gemm_.linear_f16_to_f32(
                 norm_f16, lw.self_attn.v_proj, v_buf_f32, L, kv_dim, H, cublas_ws, kCublasWsBytes, stream));
 
-            CMOSS_RETURN_IF_ERROR(sm70::rescale_rows_f32(proj_qkv_f32, row_scales, L, H * 2, stream));
-            CMOSS_RETURN_IF_ERROR(sm70::rescale_rows_f32(k_buf_f32, row_scales, L, kv_dim, stream));
-            CMOSS_RETURN_IF_ERROR(sm70::rescale_rows_f32(v_buf_f32, row_scales, L, kv_dim, stream));
+            CMOSS_RETURN_IF_ERROR(cuda_ops::rescale_rows_f32(proj_qkv_f32, row_scales, L, H * 2, stream));
+            CMOSS_RETURN_IF_ERROR(cuda_ops::rescale_rows_f32(k_buf_f32, row_scales, L, kv_dim, stream));
+            CMOSS_RETURN_IF_ERROR(cuda_ops::rescale_rows_f32(v_buf_f32, row_scales, L, kv_dim, stream));
 
-            CMOSS_RETURN_IF_ERROR(sm70::qwen35_qk_norm_partial_rope_f32(
+            CMOSS_RETURN_IF_ERROR(cuda_ops::qwen35_qk_norm_partial_rope_f32(
                 proj_qkv_f32, k_buf_f32, q_normed_f32, z_or_gate_f32, k_normed_f32,
                 lw.self_attn.q_norm, lw.self_attn.k_norm,
                 L, cfg_.num_attention_heads, cfg_.num_kv_heads, cfg_.head_dim,
                 cfg_.rotary_dim, cfg_.rope_theta, cfg_.rms_norm_eps, stream));
 
-            CMOSS_RETURN_IF_ERROR(sm70::qwen35_causal_gqa_gated_attn_f32(
+            CMOSS_RETURN_IF_ERROR(cuda_ops::qwen35_causal_gqa_gated_attn_f32(
                 q_normed_f32, k_normed_f32, v_buf_f32, z_or_gate_f32, attn_tmp_f32,
                 L, cfg_.num_attention_heads, cfg_.num_kv_heads, cfg_.head_dim, stream));
 
-            CMOSS_RETURN_IF_ERROR(sm70::f32_to_f16_row_scaled(attn_tmp_f32, proj_in_f16, row_scales2, L, H, stream));
+            CMOSS_RETURN_IF_ERROR(cuda_ops::f32_to_f16_row_scaled(attn_tmp_f32, proj_in_f16, row_scales2, L, H, stream));
 
             CMOSS_RETURN_IF_ERROR(gemm_.linear_f16_to_f32(
                 proj_in_f16, lw.self_attn.o_proj, proj_out_f32, L, H, H, cublas_ws, kCublasWsBytes, stream));
-            CMOSS_RETURN_IF_ERROR(sm70::residual_add_scaled_f32(x_f32, proj_out_f32, row_scales2, L, H, stream));
+            CMOSS_RETURN_IF_ERROR(cuda_ops::residual_add_scaled_f32(x_f32, proj_out_f32, row_scales2, L, H, stream));
         } else {
             CMOSS_RETURN_IF_ERROR(gemm_.linear_f16_to_f32(
                 norm_f16, lw.linear_attn.in_proj_qkv, proj_qkv_f32, L, conv_dim, H, cublas_ws, kCublasWsBytes, stream));
@@ -381,50 +381,50 @@ Status Qwen35Encoder::encode_tokens(
             CMOSS_RETURN_IF_ERROR(gemm_.linear_f16_to_f32(
                 norm_f16, lw.linear_attn.in_proj_b, b_f32, L, n_v_heads, H, cublas_ws, kCublasWsBytes, stream));
 
-            CMOSS_RETURN_IF_ERROR(sm70::rescale_rows_f32(proj_qkv_f32, row_scales, L, conv_dim, stream));
-            CMOSS_RETURN_IF_ERROR(sm70::rescale_rows_f32(z_or_gate_f32, row_scales, L, H, stream));
-            CMOSS_RETURN_IF_ERROR(sm70::rescale_rows_f32(a_f32, row_scales, L, n_v_heads, stream));
-            CMOSS_RETURN_IF_ERROR(sm70::rescale_rows_f32(b_f32, row_scales, L, n_v_heads, stream));
+            CMOSS_RETURN_IF_ERROR(cuda_ops::rescale_rows_f32(proj_qkv_f32, row_scales, L, conv_dim, stream));
+            CMOSS_RETURN_IF_ERROR(cuda_ops::rescale_rows_f32(z_or_gate_f32, row_scales, L, H, stream));
+            CMOSS_RETURN_IF_ERROR(cuda_ops::rescale_rows_f32(a_f32, row_scales, L, n_v_heads, stream));
+            CMOSS_RETURN_IF_ERROR(cuda_ops::rescale_rows_f32(b_f32, row_scales, L, n_v_heads, stream));
 
-            CMOSS_RETURN_IF_ERROR(sm70::deltanet_causal_conv1d_silu_f32(
+            CMOSS_RETURN_IF_ERROR(cuda_ops::deltanet_causal_conv1d_silu_f32(
                 proj_qkv_f32, lw.linear_attn.conv1d, mixed_qkv_f32,
                 L, static_cast<int>(conv_dim), cfg_.conv_kernel_size, stream));
 
-            CMOSS_RETURN_IF_ERROR(sm70::deltanet_prep_gates_f32(
+            CMOSS_RETURN_IF_ERROR(cuda_ops::deltanet_prep_gates_f32(
                 a_f32, b_f32, lw.linear_attn.a_log, lw.linear_attn.dt_bias,
                 g_f32, beta_f32, L, static_cast<int>(n_v_heads), stream));
 
-            CMOSS_RETURN_IF_ERROR(sm70::deltanet_recurrent_sm70_f32(
+            CMOSS_RETURN_IF_ERROR(cuda_ops::deltanet_recurrent_f32(
                 mixed_qkv_f32, g_f32, beta_f32, attn_tmp_f32,
                 L, cfg_.linear_num_key_heads, cfg_.linear_num_value_heads, cfg_.linear_head_dim, stream));
 
-            CMOSS_RETURN_IF_ERROR(sm70::deltanet_rmsnorm_gated_f32(
+            CMOSS_RETURN_IF_ERROR(cuda_ops::deltanet_rmsnorm_gated_f32(
                 attn_tmp_f32, z_or_gate_f32, lw.linear_attn.norm, attn_tmp2_f32,
                 L, cfg_.linear_num_value_heads, cfg_.linear_head_dim, cfg_.rms_norm_eps, stream));
 
-            CMOSS_RETURN_IF_ERROR(sm70::f32_to_f16_row_scaled(attn_tmp2_f32, proj_in_f16, row_scales2, L, H, stream));
+            CMOSS_RETURN_IF_ERROR(cuda_ops::f32_to_f16_row_scaled(attn_tmp2_f32, proj_in_f16, row_scales2, L, H, stream));
 
             CMOSS_RETURN_IF_ERROR(gemm_.linear_f16_to_f32(
                 proj_in_f16, lw.linear_attn.out_proj, proj_out_f32, L, H, H, cublas_ws, kCublasWsBytes, stream));
-            CMOSS_RETURN_IF_ERROR(sm70::residual_add_scaled_f32(x_f32, proj_out_f32, row_scales2, L, H, stream));
+            CMOSS_RETURN_IF_ERROR(cuda_ops::residual_add_scaled_f32(x_f32, proj_out_f32, row_scales2, L, H, stream));
         }
 
         // MLP (SwiGLU)
-        CMOSS_RETURN_IF_ERROR(sm70::rmsnorm_f32_to_f16_scaled(
+        CMOSS_RETURN_IF_ERROR(cuda_ops::rmsnorm_f32_to_f16_scaled(
             x_f32, lw.post_attention_layernorm, norm_f16, row_scales, L, H, cfg_.rms_norm_eps, true, stream));
         CMOSS_RETURN_IF_ERROR(gemm_.linear_f16_to_f32(
             norm_f16, lw.mlp_gate, mlp_gate_f32, L, I, H, cublas_ws, kCublasWsBytes, stream));
         CMOSS_RETURN_IF_ERROR(gemm_.linear_f16_to_f32(
             norm_f16, lw.mlp_up, mlp_up_f32, L, I, H, cublas_ws, kCublasWsBytes, stream));
-        CMOSS_RETURN_IF_ERROR(sm70::swiglu_f32_to_f16_scaled(
+        CMOSS_RETURN_IF_ERROR(cuda_ops::swiglu_f32_to_f16_scaled(
             mlp_gate_f32, mlp_up_f32, row_scales, mlp_act_f16, row_scales2, L, I, stream));
         CMOSS_RETURN_IF_ERROR(gemm_.linear_f16_to_f32(
             mlp_act_f16, lw.mlp_down, proj_out_f32, L, H, I, cublas_ws, kCublasWsBytes, stream));
-        CMOSS_RETURN_IF_ERROR(sm70::residual_add_scaled_f32(x_f32, proj_out_f32, row_scales2, L, H, stream));
+        CMOSS_RETURN_IF_ERROR(cuda_ops::residual_add_scaled_f32(x_f32, proj_out_f32, row_scales2, L, H, stream));
     }
 
     // Final norm
-    CMOSS_RETURN_IF_ERROR(sm70::rmsnorm_f32_to_f32(
+    CMOSS_RETURN_IF_ERROR(cuda_ops::rmsnorm_f32_to_f32(
         x_f32, final_norm_, proj_out_f32, L, H, cfg_.rms_norm_eps, true, stream));
 
     out_hidden_states.resize(static_cast<size_t>(L * H));

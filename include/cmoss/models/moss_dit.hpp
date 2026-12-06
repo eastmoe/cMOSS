@@ -6,8 +6,9 @@
 #include "cmoss/memory/pinned_pool.hpp"
 #include "cmoss/memory/vram_arena.hpp"
 #include "cmoss/ops/gemm.hpp"
+#include "cmoss/ops/dispatcher.hpp"
 
-#include <cuda_runtime.h>
+#include "cmoss/core/gpu_runtime.hpp"
 
 #include <cstdint>
 #include <list>
@@ -161,7 +162,7 @@ private:
 
     struct GraphEntry {
         explicit GraphEntry(GraphKey key) : key(std::move(key)) {}
-        ~GraphEntry() { if (exec) cudaGraphExecDestroy(exec); }
+        ~GraphEntry() { if (exec) (void)cudaGraphExecDestroy(exec); }
         GraphEntry(const GraphEntry&) = delete;
         GraphEntry& operator=(const GraphEntry&) = delete;
         GraphKey key;
@@ -180,6 +181,7 @@ private:
 
     MossDiTConfig cfg_;
     DiTOptions options_;
+    DiTFlashAttentionFn flash_attention_ = nullptr;
     cudaStream_t graph_stream_ = nullptr;
     const VramArena* graph_arena_ = nullptr;
     mutable std::list<GraphEntry> graphs_;

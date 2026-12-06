@@ -1,4 +1,5 @@
 #include "cmoss/pipeline/moss_pipeline.hpp"
+#include "cmoss/core/version.hpp"
 #include "cmoss/core/logger.hpp"
 #include "cmoss/core/profiler.hpp"
 #include "cmoss/format/lora.hpp"
@@ -384,7 +385,7 @@ Status MossPipeline::generate(
 
     nlohmann::json meta = {
         {"engine", "cMOSS"},
-        {"version", "M5"},
+        {"version", cmoss::kVersion},
         {"backend", backend_tag},
         {"created_at_utc", format_iso_utc()},
         {"models", {
