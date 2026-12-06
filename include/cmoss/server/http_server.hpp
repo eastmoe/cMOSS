@@ -17,6 +17,7 @@ struct SystemControlCallbacks {
     std::string host = "127.0.0.1";
     int port = 0;
     std::string config_path;
+    bool auto_open = false;
 };
 
 class HttpServer {
@@ -34,7 +35,7 @@ public:
 
     // Binds to an ephemeral port (port == 0) or specified port and starts listening.
     int bind_and_listen_async(const std::string& host, int port);
-    bool listen_blocking(const std::string& host, int port);
+    bool listen_blocking(const std::string& host, int port, std::function<void()> on_ready = {});
     void stop();
 
     int bound_port() const { return bound_port_; }

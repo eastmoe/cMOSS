@@ -3,6 +3,7 @@
 #include "cmoss/core/logger.hpp"
 #include "cmoss/core/version.hpp"
 #include "cmoss/ops/dispatcher.hpp"
+#include "cmoss/server/browser_launcher.hpp"
 #include "cmoss/server/embedded_assets.hpp"
 #include "cmoss/server/gallery_store.hpp"
 #include "cmoss/server/http_server.hpp"
@@ -33,15 +34,6 @@ std::string wide_to_utf8(const wchar_t* wstr) {
     if (needed <= 1) return {};
     std::string out(static_cast<size_t>(needed - 1), '\0');
     WideCharToMultiByte(CP_UTF8, 0, wstr, -1, out.data(), needed, nullptr, nullptr);
-    return out;
-}
-
-std::wstring utf8_to_wide(const std::string& s) {
-    if (s.empty()) return {};
-    const int needed = MultiByteToWideChar(CP_UTF8, 0, s.c_str(), -1, nullptr, 0);
-    if (needed <= 1) return {};
-    std::wstring out(static_cast<size_t>(needed - 1), L'\0');
-    MultiByteToWideChar(CP_UTF8, 0, s.c_str(), -1, out.data(), needed);
     return out;
 }
 
@@ -81,7 +73,8 @@ void print_usage() {
               << "  --lora-dir <dir>     Override LoRA directory\n"
               << "  --output-dir <dir>   Override output PNG directory\n"
               << "  --web-dir <dir>      Optional disk web/ override for development\n"
-              << "  --open               Open WebUI in default browser on startup\n"
+              << "  --open               Open WebUI in default browser on startup (overrides config)\n"
+              << "  --no-open            Do not open WebUI in default browser on startup\n"
               << "  --help               Show this help\n";
 }
 
@@ -163,7 +156,19 @@ int main() {
         } else if (args[i] == "--host" && i + 1 < args.size()) {
             host = args[++i];
         } else if (args[i] == "--port" && i + 1 < args.size()) {
-            port = std::stoi(args[++i]);
+            const std::string port_str = args[++i];
+            try {
+                size_t parsed = 0;
+                const int p = std::stoi(port_str, &parsed);
+                if (parsed != port_str.size() || p < 1 || p > 65535) {
+                    std::cerr << "Invalid --port value (must be 1-65535): " << port_str << "\n";
+                    return 1;
+                }
+                port = p;
+            } catch (...) {
+                std::cerr << "Invalid --port value: " << port_str << "\n";
+                return 1;
+            }
         } else if (args[i] == "--dit-dir" && i + 1 < args.size()) {
             paths.dit_dir = args[++i];
         } else if (args[i] == "--te-path" && i + 1 < args.size()) {
@@ -174,7 +179,8 @@ int main() {
                 paths.te_dir = p;
             } else {
                 paths.default_te_path = p;
-                paths.te_dir = std::filesystem::path(fsp).parent_path().string();
+                const std::u8string parent_u8 = fsp.parent_path().u8string();
+                paths.te_dir.assign(parent_u8.begin(), parent_u8.end());
             }
         } else if (args[i] == "--vae-path" && i + 1 < args.size()) {
             const std::string p = args[++i];
@@ -184,7 +190,8 @@ int main() {
                 paths.vae_dir = p;
             } else {
                 paths.default_vae_path = p;
-                paths.vae_dir = std::filesystem::path(fsp).parent_path().string();
+                const std::u8string parent_u8 = fsp.parent_path().u8string();
+                paths.vae_dir.assign(parent_u8.begin(), parent_u8.end());
             }
         } else if (args[i] == "--lora-dir" && i + 1 < args.size()) {
             paths.lora_dir = args[++i];
@@ -194,7 +201,17 @@ int main() {
             paths.web_dir_override = args[++i];
         } else if (args[i] == "--open") {
             auto_open = true;
+        } else if (args[i] == "--no-open") {
+            auto_open = false;
         }
+    }
+
+    cmoss::server::ModelRegistry registry(paths);
+    const cmoss::Status model_check = cmoss::server::validate_required_models(paths, registry);
+    if (!model_check.ok()) {
+        std::cerr << model_check.message() << "\n"
+                  << "请检查配置文件: " << srv_cfg.config_path << "\n";
+        return 1;
     }
 
     auto disp_res = cmoss::SMDispatcher::create(0);
@@ -202,7 +219,6 @@ int main() {
         std::cerr << "Warning: GPU dispatcher init failed: " << disp_res.status().to_string() << "\n";
     }
 
-    cmoss::server::ModelRegistry registry(paths);
     cmoss::server::GalleryStore gallery(paths.output_dir);
     cmoss::server::JobManager jobs(gallery, srv_cfg.keep_dit_on_gpu, srv_cfg.vram_budget_gb);
     cmoss::server::EmbeddedAssets assets(paths.web_dir_override);
@@ -211,6 +227,7 @@ int main() {
     sys_ctrl.host = host;
     sys_ctrl.port = port;
     sys_ctrl.config_path = srv_cfg.config_path;
+    sys_ctrl.auto_open = auto_open;
     sys_ctrl.on_restart = [&]() {
         g_restart_requested.store(true);
         g_stop_requested.store(true);
@@ -229,11 +246,15 @@ int main() {
     g_jobs = &jobs;
     SetConsoleCtrlHandler(console_ctrl_handler, TRUE);
 
-    const std::string url = "http://" + host + ":" + std::to_string(port);
+    const std::string listen_url = cmoss::server::format_http_url(host, port);
+    const std::string browser_url = cmoss::server::build_browser_url(host, port);
     std::cout << "====================================================\n"
               << "  cMOSS Liquid Glass Server v" << cmoss::kVersion << "\n"
-              << "  URL:         " << url << "\n"
-              << "  Config INI:  " << srv_cfg.config_path << "\n"
+              << "  URL:         " << listen_url << "\n";
+    if (browser_url != listen_url) {
+        std::cout << "  Browser URL: " << browser_url << "\n";
+    }
+    std::cout << "  Config INI:  " << srv_cfg.config_path << "\n"
               << "  Web Assets:  " << (assets.has_disk_override() ? ("Disk: " + assets.disk_override_dir()) : "Embedded RT_RCDATA") << "\n"
               << "  DiT Models:  " << registry.dit_count() << " (" << paths.dit_dir << ")\n"
               << "  TE Models:   " << registry.te_count() << " (" << paths.te_dir << ")\n"
@@ -243,13 +264,19 @@ int main() {
               << "====================================================\n"
               << "Press Ctrl+C to stop.\n" << std::flush;
 
+    std::function<void()> on_ready;
     if (auto_open) {
-        const std::wstring wurl = utf8_to_wide(url);
-        ShellExecuteW(nullptr, L"open", wurl.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+        on_ready = [browser_url]() {
+            std::cout << "Opening WebUI in default browser: " << browser_url << "\n" << std::flush;
+            std::string err;
+            if (!cmoss::server::open_in_default_browser(browser_url, &err)) {
+                std::cerr << "Warning: failed to open browser (" << browser_url << "): " << err << "\n" << std::flush;
+            }
+        };
     }
 
-    if (!server.listen_blocking(host, port) && !g_stop_requested.load()) {
-        std::cerr << "Failed to bind HTTP server on " << url << "\n";
+    if (!server.listen_blocking(host, port, std::move(on_ready)) && !g_stop_requested.load()) {
+        std::cerr << "Failed to bind HTTP server on " << listen_url << "\n";
         jobs.shutdown();
         return 1;
     }
@@ -260,13 +287,7 @@ int main() {
         wchar_t exe_path[MAX_PATH]{};
         const DWORD exe_len = GetModuleFileNameW(nullptr, exe_path, MAX_PATH);
         if (exe_len > 0 && exe_len < MAX_PATH) {
-            std::wstring cmdline(GetCommandLineW());
-            const std::wstring open_flag = L" --open";
-            size_t pos = cmdline.find(open_flag);
-            while (pos != std::wstring::npos) {
-                cmdline.erase(pos, open_flag.size());
-                pos = cmdline.find(open_flag);
-            }
+            const std::wstring cmdline = cmoss::server::build_restart_command_line(args, exe_path);
             STARTUPINFOW si{};
             si.cb = sizeof(si);
             PROCESS_INFORMATION pi{};

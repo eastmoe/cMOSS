@@ -5,6 +5,7 @@
 #include "cmoss/core/logger.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cctype>
 #include <filesystem>
 #include <fstream>
@@ -244,6 +245,7 @@ struct HttpServer::Impl {
                     {"host", sys_ctrl.host},
                     {"port", sys_ctrl.port},
                     {"config_path", sys_ctrl.config_path},
+                    {"auto_open", sys_ctrl.auto_open},
                     {"can_restart", static_cast<bool>(sys_ctrl.on_restart)},
                     {"can_shutdown", static_cast<bool>(sys_ctrl.on_shutdown)},
                     {"paths", {
@@ -480,12 +482,31 @@ int HttpServer::bind_and_listen_async(const std::string& host, int port) {
     return bound_port_;
 }
 
-bool HttpServer::listen_blocking(const std::string& host, int port) {
+bool HttpServer::listen_blocking(const std::string& host, int port, std::function<void()> on_ready) {
     if (!impl_->svr.bind_to_port(host.c_str(), port)) {
         return false;
     }
     bound_port_ = port;
-    return impl_->svr.listen_after_bind();
+
+    std::atomic<bool> listen_finished{false};
+    std::thread ready_thread;
+    if (on_ready) {
+        ready_thread = std::thread([this, &listen_finished, cb = std::move(on_ready)]() {
+            while (!impl_->svr.is_running() && !listen_finished.load(std::memory_order_acquire)) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            }
+            if (impl_->svr.is_running() && !listen_finished.load(std::memory_order_acquire)) {
+                cb();
+            }
+        });
+    }
+
+    const bool ok = impl_->svr.listen_after_bind();
+    listen_finished.store(true, std::memory_order_release);
+    if (ready_thread.joinable()) {
+        ready_thread.join();
+    }
+    return ok;
 }
 
 void HttpServer::stop() {

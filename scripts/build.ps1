@@ -251,10 +251,11 @@ try {
         $commands += "$gpuCompile $arch `"$src`" -o `"$objPath`""
     }
 
-    $serverLibs = "$libs icu.lib shell32.lib ws2_32.lib"
+    $serverLibs = "$libs icu.lib shell32.lib ole32.lib ws2_32.lib"
     $coreObjArgs = ($coreObjs | ForEach-Object { "`"$_`"" }) -join ' '
 
     $serverCpp = @(
+        'src/server/browser_launcher.cpp',
         'src/server/embedded_assets.cpp',
         'src/server/model_registry.cpp',
         'src/server/server_config.cpp',
