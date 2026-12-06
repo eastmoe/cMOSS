@@ -1,0 +1,12 @@
+#pragma once
+
+#define IDR_WEB_INDEX_HTML        101
+#define IDR_WEB_LIQUID_GLASS_CSS  102
+#define IDR_WEB_APP_JS            103
+#define IDR_WEB_STATE_JS          104
+#define IDR_WEB_API_JS            105
+#define IDR_WEB_GALLERY_JS        106
+#define IDR_WEB_LORA_PICKER_JS    107
+#define IDR_WEB_METADATA_PARSER_JS 108
+#define IDR_WEB_GLASS_PHYSICS_JS  109
+#define IDR_WEB_FAVICON_SVG       110

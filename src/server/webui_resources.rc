@@ -1,0 +1,12 @@
+#include "cmoss/server/resource_ids.hpp"
+
+IDR_WEB_INDEX_HTML         RCDATA "web/index.html"
+IDR_WEB_LIQUID_GLASS_CSS   RCDATA "web/css/liquid_glass.css"
+IDR_WEB_APP_JS             RCDATA "web/js/app.js"
+IDR_WEB_STATE_JS           RCDATA "web/js/state.js"
+IDR_WEB_API_JS             RCDATA "web/js/api.js"
+IDR_WEB_GALLERY_JS         RCDATA "web/js/gallery.js"
+IDR_WEB_LORA_PICKER_JS     RCDATA "web/js/lora_picker.js"
+IDR_WEB_METADATA_PARSER_JS RCDATA "web/js/metadata_parser.js"
+IDR_WEB_GLASS_PHYSICS_JS   RCDATA "web/js/glass_physics.js"
+IDR_WEB_FAVICON_SVG        RCDATA "web/favicon.svg"

@@ -1,0 +1,10 @@
+build/
+outputs/
+*.obj
+*.exe
+*.pdb
+*.exp
+*.lib
+*.res
+.vs/
+开发计划书.md

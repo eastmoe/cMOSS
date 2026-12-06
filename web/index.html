@@ -1,0 +1,776 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="auto" data-material="clear">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+  <title>cMOSS · MOSS-Image 原生推理引擎</title>
+  <link rel="icon" type="image/svg+xml" href="/favicon.svg">
+  <link rel="stylesheet" href="/css/liquid_glass.css">
+</head>
+<body>
+  <!-- Hidden SVG optical edge-lensing filter for Liquid Glass capsules -->
+  <svg id="lg-svg-defs" aria-hidden="true" width="0" height="0" style="position:absolute;width:0;height:0;overflow:hidden;pointer-events:none;">
+    <defs>
+      <filter id="lg-refract" x="-5%" y="-5%" width="110%" height="110%" color-interpolation-filters="sRGB">
+        <feImage id="lg-disp-img" result="dispMap" preserveAspectRatio="none"/>
+        <feDisplacementMap in="SourceGraphic" in2="dispMap" scale="12" xChannelSelector="R" yChannelSelector="G" result="displaced"/>
+        <feBlend in="displaced" in2="SourceGraphic" mode="normal"/>
+      </filter>
+    </defs>
+  </svg>
+
+  <!-- Subtle Ambient Backdrop (Content Ground) -->
+  <div class="ambient-backdrop" aria-hidden="true">
+    <div class="ambient-orb orb-a"></div>
+    <div class="ambient-orb orb-b"></div>
+    <div class="ambient-orb orb-c"></div>
+  </div>
+
+  <!-- =====================================================================
+       LAYER 1: CONTENT LAYER (Full-bleed, scrolls underneath floating glass)
+       ===================================================================== -->
+  <main id="content-stage" class="content-stage">
+
+    <!-- View 1: Studio Canvas -->
+    <section id="view-studio" class="view-pane is-active" aria-label="创作画布">
+      <div id="canvas-dropzone" class="studio-canvas-wrap">
+        <!-- Empty State -->
+        <div id="studio-empty" class="studio-empty">
+          <div class="empty-emblem" aria-hidden="true">
+            <svg width="40" height="40" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+              <rect x="3" y="3" width="18" height="18" rx="5"/>
+              <circle cx="9" cy="9" r="1.75"/>
+              <path d="M21 15l-4.5-4.5a2 2 0 0 0-2.83 0L6 18"/>
+            </svg>
+          </div>
+          <h1 class="empty-title">准备就绪</h1>
+          <div class="starter-chips" id="starter-chips">
+            <button type="button" class="starter-chip" data-prompt="A serene alpine lake at golden hour, crisp reflections of snow-capped peaks, volumetric mist, ultra-detailed editorial photography">高山暮色湖泊</button>
+            <button type="button" class="starter-chip" data-prompt="Architectural glass pavilion in a misty bamboo forest, soft diffused daylight, minimalist concrete and timber, 35mm film grain">竹林玻璃建筑</button>
+            <button type="button" class="starter-chip" data-prompt="Studio macro portrait of an iridescent mechanical dragonfly resting on moss, shallow depth of field, specular rim lighting">微距机械蜻蜓</button>
+          </div>
+        </div>
+
+        <!-- Active Artwork / Live Preview Stage -->
+        <div id="studio-media-frame" class="studio-media-frame is-hidden">
+          <div id="studio-media-clip" class="studio-media-clip">
+            <div id="studio-generating-bg" class="studio-generating-bg is-hidden">
+              <div class="gen-shimmer"></div>
+              <span class="gen-center-status tabular-nums" id="gen-center-status">准备中</span>
+            </div>
+            <img id="studio-preview-img" class="studio-img is-preview is-hidden" alt="实时采样预览">
+            <img id="studio-final-img" class="studio-img is-final is-hidden" alt="生成结果图像">
+
+            <!-- Clear Glass Overlay Toolbar (HIG .clear over media + localized scrim) -->
+            <div class="canvas-media-overlay is-hidden" id="canvas-media-overlay">
+              <button type="button" id="btn-zoom-toggle" class="lg-clear lg-icon-pill" aria-label="切换缩放">
+                <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                  <circle cx="11" cy="11" r="7"/><line x1="21" y1="21" x2="16.65" y2="16.65"/>
+                  <line x1="11" y1="8" x2="11" y2="14"/><line x1="8" y1="11" x2="14" y2="11"/>
+                </svg>
+                <span id="zoom-label">适应</span>
+              </button>
+              <button type="button" id="btn-inspect-current" class="lg-clear lg-icon-pill" aria-label="查看参数">
+                <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                  <circle cx="12" cy="12" r="9"/><line x1="12" y1="16" x2="12" y2="12"/><line x1="12" y1="8" x2="12.01" y2="8"/>
+                </svg>
+                <span>参数</span>
+              </button>
+              <a id="btn-download-current" class="lg-clear lg-icon-pill" download="cmoss_output.png" href="#" aria-label="下载 PNG">
+                <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                  <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/>
+                  <polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/>
+                </svg>
+                <span>下载</span>
+              </a>
+            </div>
+          </div>
+
+          <!-- Luminous Perimeter Progress Ring -->
+          <svg id="canvas-progress-ring" class="canvas-progress-ring" aria-hidden="true">
+            <defs>
+              <linearGradient id="ring-grad" x1="0%" y1="0%" x2="100%" y2="100%">
+                <stop offset="0%" stop-color="#5AC8FA"/>
+                <stop offset="35%" stop-color="#0A84FF"/>
+                <stop offset="70%" stop-color="#5E5CE6"/>
+                <stop offset="100%" stop-color="#BF5AF2"/>
+              </linearGradient>
+              <filter id="ring-blur" x="-20%" y="-20%" width="140%" height="140%">
+                <feGaussianBlur stdDeviation="4.5"/>
+              </filter>
+            </defs>
+            <rect class="ring-track" pathLength="100" fill="none"/>
+            <rect class="ring-glow" pathLength="100" fill="none" stroke="url(#ring-grad)" filter="url(#ring-blur)"/>
+            <rect class="ring-stroke" pathLength="100" fill="none" stroke="url(#ring-grad)"/>
+          </svg>
+        </div>
+      </div>
+    </section>
+
+    <!-- View 2: Server Gallery (Content Layer, opaque cards, scrolls under floating bars) -->
+    <section id="view-gallery" class="view-pane scroll-pane" aria-label="服务端图库">
+      <div class="scroll-pane-inner">
+        <header class="pane-header">
+          <div>
+            <h1 class="pane-title">服务端图库</h1>
+            <p class="pane-desc" id="gallery-summary">0 张图像</p>
+          </div>
+          <div class="pane-toolbar">
+            <div class="search-field-wrap">
+              <svg class="search-icon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                <circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/>
+              </svg>
+              <input id="gallery-search" class="solid-search-input" type="search" placeholder="搜索">
+            </div>
+            <button type="button" id="btn-gallery-refresh" class="solid-action-btn">刷新</button>
+          </div>
+        </header>
+
+        <div id="gallery-grid" class="gallery-grid"></div>
+        <div id="gallery-empty" class="pane-empty is-hidden">
+          <p>暂无图像</p>
+        </div>
+        <div id="gallery-pagination" class="pagination-row is-hidden">
+          <button type="button" id="btn-gallery-prev" class="solid-action-btn">上一页</button>
+          <span id="gallery-page-info" class="tabular-nums">1 / 1</span>
+          <button type="button" id="btn-gallery-next" class="solid-action-btn">下一页</button>
+        </div>
+      </div>
+    </section>
+
+    <!-- View 3: LoRA Visual Library (Content Layer, opaque cards, scrolls under floating bars) -->
+    <section id="view-loras" class="view-pane scroll-pane" aria-label="LoRA 视觉库">
+      <div class="scroll-pane-inner">
+        <header class="pane-header">
+          <div>
+            <h1 class="pane-title">LoRA 模型库</h1>
+            <p class="pane-desc" id="lora-summary">0 个</p>
+          </div>
+          <div class="pane-toolbar">
+            <div class="search-field-wrap">
+              <svg class="search-icon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                <circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/>
+              </svg>
+              <input id="lora-search" class="solid-search-input" type="search" placeholder="搜索">
+            </div>
+            <button type="button" id="btn-lora-clear" class="solid-action-btn">清空</button>
+          </div>
+        </header>
+
+        <div id="lora-folder-pills" class="folder-filter-row"></div>
+        <div id="lora-grid" class="lora-grid"></div>
+        <div id="lora-empty" class="pane-empty is-hidden">
+          <p>无匹配 LoRA</p>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <!-- Scroll Edge Effects (Apple iOS 26 soft top/bottom scrims) -->
+  <div class="scroll-edge-top" aria-hidden="true"></div>
+  <div class="scroll-edge-bottom" aria-hidden="true"></div>
+
+  <!-- =====================================================================
+       LAYER 2: FUNCTIONAL LIQUID GLASS LAYER (Floating above content)
+       ===================================================================== -->
+  <div id="chrome-layer" class="chrome-layer">
+
+    <!-- Top Floating Navigation Bar -->
+    <header class="top-floating-bar">
+      <!-- Center: Floating Segmented Tab Bar -->
+      <nav class="lg-regular lg-capsule segmented-nav" role="tablist" aria-label="主视图切换">
+        <div class="seg-thumb" id="nav-seg-thumb" aria-hidden="true"></div>
+        <button type="button" class="seg-tab is-active" role="tab" aria-selected="true" data-view="studio">创作 Studio</button>
+        <button type="button" class="seg-tab" role="tab" aria-selected="false" data-view="gallery">图库 Gallery</button>
+        <button type="button" class="seg-tab" role="tab" aria-selected="false" data-view="loras">
+          <span>LoRA</span>
+          <span class="badge-count tabular-nums is-hidden" id="nav-lora-count">0</span>
+        </button>
+      </nav>
+
+      <!-- Right: Utility Controls Pill -->
+      <div class="lg-regular lg-capsule utility-pill">
+        <button type="button" id="btn-material-toggle" class="icon-btn" aria-label="切换玻璃材质">
+          <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M12 3l7 4v10l-7 4-7-4V7l7-4z"/>
+            <path d="M12 21V12l7-5"/>
+            <path d="M12 12L5 7"/>
+          </svg>
+        </button>
+        <button type="button" id="btn-settings" class="icon-btn" aria-haspopup="dialog" aria-expanded="false" aria-label="设置">
+          <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+            <circle cx="12" cy="12" r="3"/>
+            <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h.09a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v.09a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/>
+          </svg>
+        </button>
+        <button type="button" id="btn-theme-toggle" class="icon-btn" aria-label="切换浅色深色外观">
+          <svg id="theme-icon-svg" width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+            <circle cx="12" cy="12" r="4"/>
+            <path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/>
+          </svg>
+        </button>
+        <button type="button" id="btn-inspector-toggle" class="icon-btn is-active" aria-label="切换参数面板">
+          <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+            <rect x="3" y="3" width="18" height="18" rx="4"/>
+            <line x1="15" y1="3" x2="15" y2="21"/>
+          </svg>
+        </button>
+      </div>
+    </header>
+
+    <!-- Floating Inspector Sheet (Right side on desktop, bottom sheet on mobile) -->
+    <aside id="inspector-sheet" class="lg-regular lg-sheet inspector-sheet" aria-label="生成参数面板">
+      <div class="inspector-scroll">
+
+        <!-- Prompt Composer -->
+        <section class="inspector-section">
+          <div class="section-head">
+            <h2 class="section-title">提示词</h2>
+            <label class="inline-switch-label">
+              <span>Dual CFG</span>
+              <input type="checkbox" id="chk-dual-cfg" class="ios-switch">
+            </label>
+          </div>
+
+          <div class="field-group">
+            <label class="field-label" for="txt-positive">正向提示词 (Positive)</label>
+            <div class="prompt-input-wrap">
+              <textarea id="txt-positive" class="well-textarea prompt-textarea" rows="4" placeholder="正向提示词"></textarea>
+              <button type="button" class="prompt-expand-btn" data-prompt-target="txt-positive" data-prompt-key="positive_prompt" data-prompt-title="正向提示词 (Positive)" aria-label="展开编辑正向提示词" title="展开大窗口编辑">
+                <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                  <polyline points="15 3 21 3 21 9"/><polyline points="9 21 3 21 3 15"/>
+                  <line x1="21" y1="3" x2="14" y2="10"/><line x1="3" y1="21" x2="10" y2="14"/>
+                </svg>
+              </button>
+            </div>
+          </div>
+
+          <div id="dual-cfg-quality-wrap" class="field-group is-hidden">
+            <label class="field-label" for="txt-quality">质量引导词 (Quality)</label>
+            <div class="prompt-input-wrap">
+              <textarea id="txt-quality" class="well-textarea prompt-textarea" rows="2" placeholder="质量提示词"></textarea>
+              <button type="button" class="prompt-expand-btn" data-prompt-target="txt-quality" data-prompt-key="quality_prompt" data-prompt-title="质量引导词 (Quality)" aria-label="展开编辑质量引导词" title="展开大窗口编辑">
+                <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                  <polyline points="15 3 21 3 21 9"/><polyline points="9 21 3 21 3 15"/>
+                  <line x1="21" y1="3" x2="14" y2="10"/><line x1="3" y1="21" x2="10" y2="14"/>
+                </svg>
+              </button>
+            </div>
+          </div>
+
+          <div class="field-group">
+            <label class="field-label" for="txt-negative">负向提示词 (Negative)</label>
+            <div class="prompt-input-wrap">
+              <textarea id="txt-negative" class="well-textarea prompt-textarea" rows="2" placeholder="负向提示词"></textarea>
+              <button type="button" class="prompt-expand-btn" data-prompt-target="txt-negative" data-prompt-key="negative_prompt" data-prompt-title="负向提示词 (Negative)" aria-label="展开编辑负向提示词" title="展开大窗口编辑">
+                <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                  <polyline points="15 3 21 3 21 9"/><polyline points="9 21 3 21 3 15"/>
+                  <line x1="21" y1="3" x2="14" y2="10"/><line x1="3" y1="21" x2="10" y2="14"/>
+                </svg>
+              </button>
+            </div>
+          </div>
+        </section>
+
+        <!-- Resolution (Default: Ratio + Megapixels; expandable custom W/H card) -->
+        <section class="inspector-section">
+          <div class="section-head">
+            <h2 class="section-title">画幅</h2>
+            <div class="section-meta-badges">
+              <span class="meta-pill tabular-nums" id="aligned-res-badge">1024 × 1024</span>
+              <span class="meta-pill is-accent is-hidden" id="tiled-vae-badge">Tiled VAE</span>
+              <button type="button" id="btn-res-expand" class="disclosure-btn" aria-expanded="false" aria-label="展开自定义分辨率">
+                <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+                  <polyline points="6 9 12 15 18 9"/>
+                </svg>
+              </button>
+            </div>
+          </div>
+
+          <div class="field-group">
+            <span class="field-label">比例</span>
+            <div class="ratio-presets" id="ratio-presets">
+              <button type="button" class="ratio-chip is-active" data-ratio="1:1">1:1</button>
+              <button type="button" class="ratio-chip" data-ratio="4:3">4:3</button>
+              <button type="button" class="ratio-chip" data-ratio="3:4">3:4</button>
+              <button type="button" class="ratio-chip" data-ratio="3:2">3:2</button>
+              <button type="button" class="ratio-chip" data-ratio="2:3">2:3</button>
+              <button type="button" class="ratio-chip" data-ratio="16:9">16:9</button>
+              <button type="button" class="ratio-chip" data-ratio="9:16">9:16</button>
+            </div>
+          </div>
+
+          <div class="slider-field">
+            <div class="slider-top">
+              <label class="field-label" for="rng-mp">像素总量 (MP)</label>
+              <div class="mp-num-wrap">
+                <input type="number" id="num-mp" class="well-number tabular-nums" min="0.25" max="16" step="0.05" value="1.00">
+                <span class="mp-unit">MP</span>
+              </div>
+            </div>
+            <input type="range" id="rng-mp" class="ios-slider" min="0.5" max="4.0" step="0.02" value="1.0">
+          </div>
+
+          <div id="res-detail-card" class="collapsible-card is-hidden">
+            <div class="res-controls-grid">
+              <div class="slider-field">
+                <div class="slider-top">
+                  <label class="field-label" for="rng-width">宽度 W</label>
+                  <input type="number" id="num-width" class="well-number tabular-nums" min="512" max="4096" step="32" value="1024">
+                </div>
+                <input type="range" id="rng-width" class="ios-slider" min="512" max="4096" step="32" value="1024">
+              </div>
+
+              <button type="button" id="btn-swap-res" class="swap-btn" aria-label="交换宽高">
+                <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                  <polyline points="17 1 21 5 17 9"/><path d="M3 11V9a4 4 0 0 1 4-4h14"/>
+                  <polyline points="7 23 3 19 7 15"/><path d="M21 13v2a4 4 0 0 1-4 4H3"/>
+                </svg>
+              </button>
+
+              <div class="slider-field">
+                <div class="slider-top">
+                  <label class="field-label" for="rng-height">高度 H</label>
+                  <input type="number" id="num-height" class="well-number tabular-nums" min="512" max="4096" step="32" value="1024">
+                </div>
+                <input type="range" id="rng-height" class="ios-slider" min="512" max="4096" step="32" value="1024">
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- Sampling & CFG -->
+        <section class="inspector-section">
+          <div class="section-head">
+            <h2 class="section-title">采样与引导</h2>
+            <span class="meta-pill is-hidden" id="cfg-prune-badge">自动裁剪负分支</span>
+          </div>
+
+          <div class="slider-field">
+            <div class="slider-top">
+              <label class="field-label" for="rng-steps">采样步数 (Steps)</label>
+              <input type="number" id="num-steps" class="well-number tabular-nums" min="1" max="100" step="1" value="20">
+            </div>
+            <input type="range" id="rng-steps" class="ios-slider" min="1" max="100" step="1" value="20">
+          </div>
+
+          <div class="slider-field">
+            <div class="slider-top">
+              <label class="field-label" id="lbl-cfg-desc" for="rng-cfg-desc">CFG Scale</label>
+              <input type="number" id="num-cfg-desc" class="well-number tabular-nums" min="0" max="20" step="0.1" value="4.0">
+            </div>
+            <input type="range" id="rng-cfg-desc" class="ios-slider" min="0" max="20" step="0.1" value="4.0">
+          </div>
+
+          <div id="dual-cfg-controls" class="dual-cfg-controls is-hidden">
+            <div class="slider-field">
+              <div class="slider-top">
+                <label class="field-label" for="rng-cfg-qual">Quality CFG</label>
+                <input type="number" id="num-cfg-qual" class="well-number tabular-nums" min="0" max="20" step="0.1" value="1.5">
+              </div>
+              <input type="range" id="rng-cfg-qual" class="ios-slider" min="0" max="20" step="0.1" value="1.5">
+            </div>
+            <div class="field-group">
+              <label class="field-label" for="sel-dual-style">Dual CFG 组合模式</label>
+              <select id="sel-dual-style" class="well-select">
+                <option value="regular">Regular</option>
+                <option value="nested">Nested</option>
+              </select>
+            </div>
+          </div>
+        </section>
+
+        <!-- Advanced Parameters (Collapsed by default; multi-select Layer Skip, Sampler, Scheduler, Seed) -->
+        <section class="inspector-section">
+          <div class="section-head">
+            <h2 class="section-title">高级参数</h2>
+            <div class="section-meta-badges">
+              <span class="meta-pill tabular-nums" id="advanced-summary-pill">Euler · Simple</span>
+              <button type="button" id="btn-advanced-expand" class="disclosure-btn" aria-expanded="false" aria-label="展开高级参数">
+                <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+                  <polyline points="6 9 12 15 18 9"/>
+                </svg>
+              </button>
+            </div>
+          </div>
+
+          <div id="advanced-params-card" class="collapsible-card is-hidden">
+            <div class="field-group">
+              <div class="slider-top">
+                <span class="field-label">层跳过 (Layer Skip)</span>
+                <button type="button" id="btn-skip-clear" class="text-action-btn is-hidden">清除</button>
+              </div>
+              <div class="skip-chips-row" id="skip-layer-chips">
+                <button type="button" class="skip-chip" data-layer="22" aria-pressed="false">22</button>
+                <button type="button" class="skip-chip" data-layer="24" aria-pressed="false">24</button>
+                <button type="button" class="skip-chip" data-layer="26" aria-pressed="false">26</button>
+              </div>
+            </div>
+
+            <div class="field-row-2">
+              <div class="field-group">
+                <label class="field-label" for="sel-sampler">采样器</label>
+                <select id="sel-sampler" class="well-select">
+                  <option value="euler">Euler</option>
+                  <option value="er_sde">ER-SDE</option>
+                  <option value="lcm">LCM</option>
+                </select>
+              </div>
+              <div class="field-group">
+                <label class="field-label" for="sel-scheduler">调度器</label>
+                <select id="sel-scheduler" class="well-select">
+                  <option value="simple">Simple</option>
+                  <option value="sgm_uniform">SGM-Uniform</option>
+                </select>
+              </div>
+            </div>
+
+            <div class="field-group">
+              <label class="field-label" for="num-seed">随机种子 (Seed)</label>
+              <div class="seed-input-row">
+                <input type="number" id="num-seed" class="well-number seed-num tabular-nums" value="-1" placeholder="-1">
+                <button type="button" id="btn-seed-random" class="well-icon-btn" aria-label="设为随机种子">
+                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                    <rect x="3" y="3" width="18" height="18" rx="4"/>
+                    <circle cx="8.5" cy="8.5" r="1" fill="currentColor"/><circle cx="15.5" cy="15.5" r="1" fill="currentColor"/>
+                    <circle cx="12" cy="12" r="1" fill="currentColor"/>
+                  </svg>
+                </button>
+                <button type="button" id="btn-seed-lock" class="well-icon-btn" aria-label="锁定最近一次种子">
+                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                    <rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/>
+                  </svg>
+                </button>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- Active LoRAs -->
+        <section class="inspector-section">
+          <div class="section-head">
+            <h2 class="section-title">已启用 LoRA</h2>
+            <button type="button" id="btn-open-lora-tab" class="text-action-btn">+ 选择 LoRA</button>
+          </div>
+          <div id="active-loras-list" class="active-loras-list">
+            <p class="hint-line">未启用</p>
+          </div>
+        </section>
+
+      </div>
+    </aside>
+
+    <!-- Bottom Floating Action Island -->
+    <div class="bottom-action-dock" id="bottom-action-dock">
+      <div class="lg-regular lg-capsule action-island" id="action-island">
+        <div class="progress-info is-hidden" id="job-progress-info">
+          <span class="progress-stage" id="progress-stage-label">准备中</span>
+          <span class="progress-metrics tabular-nums" id="progress-metrics-label">0 / 20</span>
+        </div>
+
+        <button type="button" id="btn-generate" class="lg-tinted lg-capsule generate-cta">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+            <polygon points="5 3 19 12 5 21 5 3"/>
+          </svg>
+          <span>生成图像</span>
+        </button>
+
+        <button type="button" id="btn-cancel" class="lg-tinted-danger lg-capsule cancel-cta is-hidden">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+            <rect x="6" y="6" width="12" height="12" rx="2"/>
+          </svg>
+          <span>停止</span>
+        </button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Apple iOS 26 Settings Split-View Window (direct body child for clean stacking) -->
+  <div id="settings-modal-backdrop" class="cmoss-dialog-overlay is-hidden" role="dialog" aria-modal="true" aria-label="设置">
+    <div class="lg-regular lg-sheet settings-window">
+      <aside class="settings-sidebar" aria-label="设置分类">
+        <div class="settings-sidebar-head">
+          <h2 class="settings-main-title">设置</h2>
+        </div>
+        <nav class="settings-nav" role="tablist">
+          <button type="button" class="settings-nav-item is-active" role="tab" aria-selected="true" data-settings-tab="models">
+            <span class="s-icon s-icon-blue">
+              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M12 2L2 7l10 5 10-5-10-5z"/><path d="M2 17l10 5 10-5"/><path d="M2 12l10 5 10-5"/>
+              </svg>
+            </span>
+            <span>模型</span>
+          </button>
+          <button type="button" class="settings-nav-item" role="tab" aria-selected="false" data-settings-tab="engine">
+            <span class="s-icon s-icon-purple">
+              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                <polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/>
+              </svg>
+            </span>
+            <span>推理</span>
+          </button>
+          <button type="button" class="settings-nav-item" role="tab" aria-selected="false" data-settings-tab="monitor">
+            <span class="s-icon s-icon-green">
+              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                <rect x="4" y="4" width="16" height="16" rx="2"/><rect x="9" y="9" width="6" height="6"/>
+                <line x1="9" y1="1" x2="9" y2="4"/><line x1="15" y1="1" x2="15" y2="4"/>
+                <line x1="9" y1="20" x2="9" y2="23"/><line x1="15" y1="20" x2="15" y2="23"/>
+              </svg>
+            </span>
+            <span>占用</span>
+          </button>
+          <button type="button" class="settings-nav-item" role="tab" aria-selected="false" data-settings-tab="system">
+            <span class="s-icon s-icon-gray">
+              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                <rect x="2" y="3" width="20" height="14" rx="2"/><line x1="8" y1="21" x2="16" y2="21"/><line x1="12" y1="17" x2="12" y2="21"/>
+              </svg>
+            </span>
+            <span>系统</span>
+          </button>
+        </nav>
+      </aside>
+
+      <div class="settings-content">
+        <div class="settings-content-head">
+          <h3 class="settings-pane-title" id="settings-pane-title">模型</h3>
+          <button type="button" id="btn-settings-close" class="icon-btn" aria-label="关闭设置">
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+              <line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/>
+            </svg>
+          </button>
+        </div>
+
+        <div class="settings-scroll">
+          <!-- Tab 1: Models -->
+          <section id="settings-pane-models" class="settings-pane is-active">
+            <div class="ios-group">
+              <div class="ios-row-stack">
+                <label class="ios-row-label" for="sel-dit">扩散模型 (DiT)</label>
+                <select id="sel-dit" class="well-select"></select>
+              </div>
+              <div class="ios-row-stack">
+                <label class="ios-row-label" for="sel-te">文本编码器 (Qwen3.5-9B)</label>
+                <select id="sel-te" class="well-select"></select>
+              </div>
+              <div class="ios-row-stack">
+                <label class="ios-row-label" for="sel-vae">VAE 解码器 (FLUX.2)</label>
+                <select id="sel-vae" class="well-select"></select>
+              </div>
+            </div>
+            <div class="ios-group">
+              <button type="button" id="btn-refresh-models" class="ios-action-row">
+                <span>重新扫描本地模型与 LoRA</span>
+                <span class="ios-action-accent">扫描</span>
+              </button>
+            </div>
+          </section>
+
+          <!-- Tab 2: Engine -->
+          <section id="settings-pane-engine" class="settings-pane">
+            <div class="ios-group">
+              <div class="ios-row-inline">
+                <label class="ios-row-label" for="sel-vae-precision">VAE 精度</label>
+                <select id="sel-vae-precision" class="well-select ios-compact-select">
+                  <option value="mixed">Mixed (FP16-TC + FP32)</option>
+                  <option value="dual-fp16">Dual-FP16 TC</option>
+                  <option value="fp32">Pure FP32</option>
+                </select>
+              </div>
+              <div class="ios-row-inline">
+                <label class="ios-row-label" for="sel-host-policy">主机内存缓存</label>
+                <select id="sel-host-policy" class="well-select ios-compact-select">
+                  <option value="full_ram">FullRAM 常驻</option>
+                  <option value="mmap">OnDemand Mmap</option>
+                </select>
+              </div>
+            </div>
+
+            <div class="ios-group">
+              <label class="ios-row-inline ios-row-click">
+                <span>启用 CUDA Graph 缓存</span>
+                <input type="checkbox" id="chk-cuda-graph" class="ios-switch" checked>
+              </label>
+              <label class="ios-row-inline ios-row-click">
+                <span>强制 Tiled VAE 分块解码</span>
+                <input type="checkbox" id="chk-tiled-vae" class="ios-switch">
+              </label>
+              <label class="ios-row-inline ios-row-click">
+                <span>实时 Latent RGB 步进预览</span>
+                <input type="checkbox" id="chk-live-preview" class="ios-switch" checked>
+              </label>
+            </div>
+
+            <div class="ios-group">
+              <button type="button" id="btn-clear-cache" class="ios-action-row">
+                <span>清空 Prompt Embedding 缓存</span>
+                <span class="ios-action-accent tabular-nums" id="engine-cache-count">0 条</span>
+              </button>
+            </div>
+          </section>
+
+          <!-- Tab 3: Monitor (VRAM / RAM / Hardware) -->
+          <section id="settings-pane-monitor" class="settings-pane">
+            <div class="ios-group meter-card">
+              <div class="meter-head">
+                <span class="meter-title">显存占用 (VRAM)</span>
+                <span class="meter-val tabular-nums" id="mon-vram-val">-- / -- GiB</span>
+              </div>
+              <div class="meter-bar-track">
+                <div class="meter-bar-fill meter-vram" id="mon-vram-bar" style="width:0%"></div>
+              </div>
+            </div>
+
+            <div class="ios-group meter-card">
+              <div class="meter-head">
+                <span class="meter-title">主机内存 (Host RAM)</span>
+                <span class="meter-val tabular-nums" id="mon-ram-val">-- / -- GiB</span>
+              </div>
+              <div class="meter-bar-track">
+                <div class="meter-bar-fill meter-ram" id="mon-ram-bar" style="width:0%"></div>
+              </div>
+            </div>
+
+            <div class="ios-group">
+              <div class="ios-row-inline">
+                <span class="ios-row-label">显卡设备</span>
+                <span class="ios-row-value tabular-nums" id="mon-gpu-name">--</span>
+              </div>
+              <div class="ios-row-inline">
+                <span class="ios-row-label">计算架构 / 后端</span>
+                <span class="ios-row-value tabular-nums" id="mon-gpu-arch">--</span>
+              </div>
+              <div class="ios-row-inline">
+                <span class="ios-row-label">驱动模式</span>
+                <span class="ios-row-value" id="mon-driver-mode">--</span>
+              </div>
+              <div class="ios-row-inline">
+                <span class="ios-row-label">模型 RAM 池</span>
+                <span class="ios-row-value tabular-nums" id="mon-host-cache">-- GiB</span>
+              </div>
+              <div class="ios-row-inline">
+                <span class="ios-row-label">Prompt 缓存</span>
+                <span class="ios-row-value tabular-nums" id="mon-prompt-cache">0 条</span>
+              </div>
+              <div class="ios-row-inline">
+                <span class="ios-row-label">任务状态</span>
+                <span class="ios-row-value" id="mon-job-status">空闲</span>
+              </div>
+            </div>
+          </section>
+
+          <!-- Tab 4: System Info & Controls -->
+          <section id="settings-pane-system" class="settings-pane">
+            <div class="ios-group">
+              <div class="ios-row-inline">
+                <span class="ios-row-label">引擎版本</span>
+                <span class="ios-row-value tabular-nums" id="sys-version">cMOSS M5</span>
+              </div>
+              <div class="ios-row-inline">
+                <span class="ios-row-label">监听地址</span>
+                <span class="ios-row-value tabular-nums" id="sys-endpoint">--</span>
+              </div>
+              <div class="ios-row-stack">
+                <span class="ios-row-label">配置文件 (INI)</span>
+                <span class="ios-row-path tabular-nums" id="sys-config-path">--</span>
+              </div>
+              <div class="ios-row-stack">
+                <span class="ios-row-label">扩散模型目录</span>
+                <span class="ios-row-path tabular-nums" id="sys-dit-dir">--</span>
+              </div>
+              <div class="ios-row-stack">
+                <span class="ios-row-label">LoRA 目录</span>
+                <span class="ios-row-path tabular-nums" id="sys-lora-dir">--</span>
+              </div>
+              <div class="ios-row-stack">
+                <span class="ios-row-label">输出目录</span>
+                <span class="ios-row-path tabular-nums" id="sys-output-dir">--</span>
+              </div>
+            </div>
+
+            <div class="ios-group">
+              <button type="button" id="btn-sys-rescan" class="ios-action-row">
+                <span>重新扫描模型</span>
+                <span class="ios-action-accent">执行</span>
+              </button>
+              <button type="button" id="btn-sys-clear-cache" class="ios-action-row">
+                <span>清空 Prompt 缓存</span>
+                <span class="ios-action-accent">执行</span>
+              </button>
+            </div>
+
+            <div class="ios-group">
+              <button type="button" id="btn-sys-restart" class="ios-action-row">
+                <span>重启服务</span>
+                <span class="ios-action-warn">重启</span>
+              </button>
+              <button type="button" id="btn-sys-shutdown" class="ios-action-row">
+                <span>关闭服务</span>
+                <span class="ios-action-danger" id="lbl-sys-shutdown">关闭</span>
+              </button>
+            </div>
+          </section>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Metadata / Gallery Detail Sheet Overlay -->
+  <div id="detail-modal-backdrop" class="cmoss-dialog-overlay is-hidden" role="dialog" aria-modal="true" aria-label="图像详情与参数">
+    <div class="lg-regular lg-sheet detail-sheet">
+      <div class="detail-media-pane">
+        <img id="detail-img" alt="图像详情">
+      </div>
+      <div class="detail-info-pane">
+        <div class="detail-header">
+          <div>
+            <h2 class="detail-title" id="detail-filename">image.png</h2>
+            <p class="detail-sub tabular-nums" id="detail-dims">1024 × 1024</p>
+          </div>
+          <button type="button" id="btn-detail-close" class="icon-btn" aria-label="关闭详情">
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+              <line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/>
+            </svg>
+          </button>
+        </div>
+        <div id="detail-meta-body" class="detail-meta-scroll" role="region" aria-label="图像参数" tabindex="0"></div>
+        <div class="detail-footer">
+          <button type="button" id="btn-reimport-meta" class="lg-tinted lg-capsule detail-primary-btn">应用参数</button>
+          <a id="btn-detail-download" class="solid-action-btn" download href="#">下载 PNG</a>
+          <button type="button" id="btn-detail-delete" class="solid-danger-btn">删除</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Expanded Prompt Editor Modal -->
+  <div id="prompt-modal-backdrop" class="cmoss-dialog-overlay is-hidden" role="dialog" aria-modal="true" aria-labelledby="prompt-modal-title">
+    <div class="lg-regular lg-sheet prompt-editor-sheet">
+      <div class="prompt-editor-head">
+        <div class="prompt-editor-title-wrap">
+          <h2 class="prompt-editor-title" id="prompt-modal-title">正向提示词 (Positive)</h2>
+          <span class="meta-pill tabular-nums" id="prompt-modal-count">0 字</span>
+        </div>
+        <button type="button" id="btn-prompt-modal-close" class="icon-btn" aria-label="关闭提示词编辑器">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+            <line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/>
+          </svg>
+        </button>
+      </div>
+      <textarea id="prompt-modal-textarea" class="well-textarea prompt-editor-textarea" placeholder="在此查看或编辑完整提示词..."></textarea>
+      <div class="prompt-editor-footer">
+        <span class="hint-line">修改实时同步 · Esc 关闭 · Ctrl+Enter 生成</span>
+        <div class="prompt-editor-actions">
+          <button type="button" id="btn-prompt-modal-copy" class="solid-action-btn">复制</button>
+          <button type="button" id="btn-prompt-modal-clear" class="solid-danger-btn">清空</button>
+          <button type="button" id="btn-prompt-modal-done" class="lg-tinted lg-capsule prompt-done-btn">完成</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Toast Stack -->
+  <div id="toast-stack" class="toast-stack" aria-live="polite"></div>
+
+  <script type="module" src="/js/app.js"></script>
+</body>
+</html>
