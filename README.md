@@ -12,15 +12,15 @@ cMOSS 是一个专为 MOSS-Image 打造的本地文生图推理程序，内置�
 
 运行 cMOSS 需要准备以下四类文件：
 
-1. **主程序（`cmoss.exe`）**：直接前往本仓库的 [Releases](https://github.com/eastmoe/cMOSS/releases) 页面下载对应平台的压缩包（如 `cmoss-0.0.2-win-cu129.zip` 或 `cmoss-0.0.2-win-rocm102.zip`），解压后即可运行（已内置对应的 CUDA / ROCm 运行时 DLL 与算子库，仅需安装兼容的显卡驱动，无需额外配置 CUDA Toolkit 或 ROCm SDK）。
+1. **主程序（`cmoss.exe`）**：直接前往本仓库的 [Releases](https://github.com/eastmoe/cMOSS/releases) 页面下载对应平台的压缩包（如 `cmoss-0.0.2-win-cu129.zip` 或 `cmoss-0.0.2-win-rocm102.zip`）。GPU 算子编入主程序，压缩包随附对应的运行时 DLL。安装兼容的显卡驱动后，解压即可运行。
 2. **文本编码器、扩散模型、VAE**：这三类模型文件可直接前往 ModelScope 下载：<https://modelscope.cn/comfy-org/moss-image>
 
 ## 当前局限
 
 目前支持 Windows 平台和 INT8 量化模型。
 
-- **NVIDIA** 使用 CUDA 12.9 构建，面向计算能力 5.0 及以上的显卡，需要兼容的 NVIDIA 驱动。`sm_70`（如 Tesla V100）自动使用 `SM70_VOLTA` 优化路径，其余显卡使用 `GENERIC_CUDA`。驱动首次加载通用内核时可能需要即时编译 PTX。
-- **AMD** 使用 ROCm 10.2 的 HIP 与 rocBLAS，需要兼容的 AMD 驱动和 SDK 中与显卡匹配的设备包。默认使用 `gfx9-generic`、`gfx10-1-generic`、`gfx10-3-generic`、`gfx11-generic` 和 `gfx12-generic`  架构族内核。
+- **NVIDIA** 使用 CUDA 12.9 和 CUTLASS 构建，面向计算能力 5.0 及以上的显卡，需要兼容的 NVIDIA 驱动。`sm_70`（如 Tesla V100）自动使用 `SM70_VOLTA` 优化路径，其余显卡使用 `GENERIC_CUDA`。驱动首次加载通用内核时可能需要即时编译 PTX。
+- **AMD** 使用 ROCm 10.2 的 HIP 构建，GEMM 由随程序编译的 HIP 内核执行。需要兼容的 AMD 驱动，默认构建 `gfx9-generic`、`gfx10-1-generic`、`gfx10-3-generic`、`gfx11-generic` 和 `gfx12-generic` 架构族内核。
 
 ## 界面预览
 

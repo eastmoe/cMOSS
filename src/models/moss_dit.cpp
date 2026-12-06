@@ -142,7 +142,7 @@ Status MossDiT::load(
     if (options_.cuda_graph && !graph_stream_) {
         CMOSS_CHECK_CUDA(cudaStreamCreateWithFlags(&graph_stream_, cudaStreamNonBlocking));
     }
-    auto gemm_res = CublasGemmContext::create();
+    auto gemm_res = GemmContext::create();
     if (!gemm_res.ok()) return gemm_res.status();
     gemm_ = std::move(gemm_res).value();
 
@@ -448,7 +448,7 @@ Status MossDiT::run_linear(
             ScopedNvtxRange range(w.is_int8 ? "DiT INT8 to FP16 Tensor Core GEMM" : "DiT FP16 Tensor Core GEMM");
             CMOSS_RETURN_IF_ERROR(gemm_.linear_f16_to_f32(
                 sc.act_f16, weight, y_chunk, cur_M, w.out_features, w.in_features,
-                sc.cublas_ws, sc.cublas_ws_bytes, stream));
+                stream));
         }
         if (!input_situ || col_scales || w.bias.data) {
             CMOSS_RETURN_IF_ERROR(cuda_ops::dit_linear_epilogue_f32(
@@ -530,11 +530,6 @@ Status MossDiT::forward(
     };
 
     ScratchContext sc;
-    sc.cublas_ws_bytes = 32ULL * 1024 * 1024;
-    {
-        auto r = alloc_void(sc.cublas_ws_bytes); if (!r.ok()) return r.status();
-        sc.cublas_ws = r.value();
-    }
     {
         // Large enough for chunk_S * 16384 * 2 (or chunk_S * 8192 * 2 + chunk_S * rank * 2)
         auto r = alloc_void(static_cast<size_t>(chunk_S) * 16384ULL * 2ULL); if (!r.ok()) return r.status();
@@ -762,12 +757,12 @@ Status MossDiT::forward(
                                 q + q_off * D, legacy_q, d_q_max, cur_q, D, h_off, HD, stream));
                             CMOSS_RETURN_IF_ERROR(gemm_.linear_f16_to_f32(
                                 legacy_q, legacy_k, legacy_scores, cur_q, S, HD,
-                                sc.cublas_ws, sc.cublas_ws_bytes, stream));
+                                stream));
                             CMOSS_RETURN_IF_ERROR(cuda_ops::attn_softmax_scale_to_f16(
                                 legacy_scores, legacy_probs, cur_q, S, base_scale, d_q_max, d_k_max, stream));
                             CMOSS_RETURN_IF_ERROR(gemm_.matmul_f16_to_f32(
                                 legacy_probs, false, legacy_v, false, legacy_out, cur_q, HD, S,
-                                sc.cublas_ws, sc.cublas_ws_bytes, stream));
+                                stream));
                             CMOSS_RETURN_IF_ERROR(cuda_ops::scatter_head_f32_scaled(
                                 legacy_out, attn_out + q_off * D, d_v_max, cur_q, D, h_off, HD, stream));
                         }

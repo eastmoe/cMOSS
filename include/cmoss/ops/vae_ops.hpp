@@ -78,7 +78,7 @@ Status vae_postprocess_to_rgb8(
     int64_t num_pixels,
     cudaStream_t stream);
 
-// Shared chunked cuBLAS attention helpers (used by Flux2VaeDecoder mid.attn_1 and MossDiT for S >= 1024).
+// Shared chunked GEMM attention helpers (used by Flux2VaeDecoder mid.attn_1 and MossDiT for S >= 1024).
 Status extract_head_absmax_f32(
     const float* src,
     float* out_max_abs,

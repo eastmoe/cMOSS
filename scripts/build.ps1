@@ -35,29 +35,6 @@ function Copy-FileIfChanged {
     Copy-Item -LiteralPath $SourcePath -Destination $dstPath -Force
 }
 
-function Sync-Directory {
-    param(
-        [Parameter(Mandatory)][string]$SourceDir,
-        [Parameter(Mandatory)][string]$DestinationDir,
-        [string]$FileFilter = '*'
-    )
-    if (-not (Test-Path -LiteralPath $SourceDir -PathType Container)) {
-        throw "Required runtime directory not found: $SourceDir"
-    }
-    New-Item -ItemType Directory -Path $DestinationDir -Force | Out-Null
-    $roboArgs = @($SourceDir, $DestinationDir)
-    if ($FileFilter -eq '*') {
-        $roboArgs += @('/MIR')
-    } else {
-        $roboArgs += @($FileFilter, '/PURGE')
-    }
-    $roboArgs += @('/NFL', '/NDL', '/NJH', '/NJS', '/NC', '/NS', '/NP', '/MT:8')
-    & robocopy @roboArgs | Out-Null
-    if ($LASTEXITCODE -ge 8) {
-        throw "robocopy failed ($LASTEXITCODE) syncing '$SourceDir' -> '$DestinationDir'"
-    }
-}
-
 if (-not $Version) {
     $versionFile = Join-Path $root 'VERSION'
     if (-not (Test-Path -LiteralPath $versionFile -PathType Leaf)) {
@@ -135,9 +112,7 @@ try {
         if (-not (Test-Path -LiteralPath $bitcodeDir)) {
             $bitcodeDir = Join-Path $RocmPath 'amdgcn\bitcode'
         }
-        foreach ($file in @($hip, $hostCompiler, "$bitcodeDir\ockl.bc",
-            "$RocmPath\include\rocblas\rocblas.h", "$RocmPath\lib\rocblas.lib",
-            "$RocmPath\lib\amdhip64.lib", "$rocmBin\rocblas.dll")) {
+        foreach ($file in @($hip, $hostCompiler, "$bitcodeDir\ockl.bc", "$RocmPath\lib\amdhip64.lib")) {
             if (-not (Test-Path -LiteralPath $file)) { throw "Missing ROCm SDK file: $file" }
         }
         $hipDlls = @(Get-ChildItem -LiteralPath $rocmBin -Filter 'amdhip64*.dll' -File)
@@ -147,7 +122,7 @@ try {
         $hipOpt = if ($Configuration -eq 'Debug') { '-O0 -g' } else { '-O3 -DNDEBUG' }
         $hipArch = ($RocmArch | Select-Object -Unique | ForEach-Object { "--offload-arch=$_" }) -join ' '
         $gpuCompile = "`"$hip`" -x hip -std=c++20 $hipOpt -fms-runtime-lib=dll -fexceptions -fcxx-exceptions -DCMOSS_USE_ROCM -DNOMINMAX -DWIN32_LEAN_AND_MEAN -Iinclude -Ithird_party --rocm-path=`"$RocmPath`" --rocm-device-lib-path=`"$bitcodeDir`" -mcode-object-version=6 $hipArch -c"
-        $libs = "`"$RocmPath\lib\amdhip64.lib`" `"$RocmPath\lib\rocblas.lib`""
+        $libs = "`"$RocmPath\lib\amdhip64.lib`""
         $rocmSdkExe = Join-Path $root '.venv\Scripts\rocm-sdk.exe'
         $rocmVerRaw = $null
         if (Test-Path -LiteralPath $rocmSdkExe -PathType Leaf) {
@@ -191,7 +166,8 @@ try {
         $sm70Arch = '-gencode arch=compute_70,code=sm_70'
         # Keep native SM70 code for the shared kernels and PTX for driver JIT on other GPUs.
         $sharedCudaArch = "$sm70Arch -gencode arch=compute_50,code=compute_50 -gencode arch=compute_60,code=compute_60"
-        $libs = "`"$cudaPath\lib\x64\cuda.lib`" `"$cudaPath\lib\x64\cudart.lib`" `"$cudaPath\lib\x64\cublas.lib`" `"$cudaPath\lib\x64\cublasLt.lib`""
+        $cutlassArch = "$sharedCudaArch -gencode arch=compute_75,code=compute_75"
+        $libs = "`"$cudaPath\lib\x64\cuda.lib`" `"$cudaPath\lib\x64\cudart.lib`""
         $toolchain = "CUDA $cudaPath ($platformTag)"
     }
 
@@ -215,7 +191,8 @@ try {
         'src/pipeline/moss_pipeline.cpp',
         'src/sampling/scheduler.cpp',
         'src/sampling/sampler.cpp',
-        'src/ops/dispatcher.cpp'
+        'src/ops/dispatcher.cpp',
+        'src/ops/gemm.cpp'
     )
     $gpuSources = @(
         'src/ops/cuda/cuda_ops.cu',
@@ -228,10 +205,11 @@ try {
         'src/ops/cuda/vae_ops.cu'
     )
     $sm70Source = 'src/ops/sm70/flash_attn_sm70.cu'
+    $cutlassSource = 'src/ops/cuda/cutlass_gemm.cu'
     if ($Backend -eq 'ROCm') {
-        $coreCpp += 'src/ops/rocm/rocblas_gemm.cpp'
+        $gpuSources += 'src/ops/rocm/hip_gemm.cu'
     } else {
-        $gpuSources += @('src/ops/cuda/cublas_gemm.cu', $sm70Source)
+        $gpuSources += @($cutlassSource, $sm70Source)
     }
     $coreObjs = @()
 
@@ -246,7 +224,13 @@ try {
         $objPath = "$objDir/$objName"
         $coreObjs += $objPath
         $arch = if ($Backend -eq 'CUDA') {
-            if ($src -eq $sm70Source) { $sm70Arch } else { $sharedCudaArch }
+            if ($src -eq $sm70Source) {
+                $sm70Arch
+            } elseif ($src -eq $cutlassSource) {
+                "$cutlassArch --expt-relaxed-constexpr -Xcompiler=/Zc:__cplusplus,/bigobj -Ithird_party/cutlass/include"
+            } else {
+                $sharedCudaArch
+            }
         }
         $commands += "$gpuCompile $arch `"$src`" -o `"$objPath`""
     }
@@ -291,24 +275,15 @@ try {
     $binFull = (Resolve-Path -LiteralPath $binDir).Path
     $stagedItems = @('cmoss.exe')
     if ($Backend -eq 'ROCm') {
-        # Stage all direct/transitive ROCm runtime DLLs and kernel/library data alongside cmoss.exe
-        # so the binary runs standalone without .venv or a system ROCm installation.
+        # Stage the HIP runtime and its companion DLLs for SDK-free distribution.
         $rocmDlls = @($hipDlls.FullName) + @(
             "$rocmBin\amd_comgr.dll",
-            "$rocmBin\rocm_kpack.dll",
-            "$rocmBin\rocblas.dll",
-            "$rocmBin\libhipblaslt.dll",
-            "$rocmBin\libtensilelite-host.dll",
-            "$rocmBin\origami.dll"
+            "$rocmBin\rocm_kpack.dll"
         )
         foreach ($dll in $rocmDlls) {
             Copy-FileIfChanged -SourcePath $dll -DestinationDir $binFull
             $stagedItems += [IO.Path]::GetFileName($dll)
         }
-        Sync-Directory -SourceDir "$RocmPath\.kpack" -DestinationDir (Join-Path $binFull '.kpack') -FileFilter 'blas_lib_*.kpack'
-        Sync-Directory -SourceDir "$rocmBin\rocblas\library" -DestinationDir (Join-Path $binFull 'rocblas\library')
-        Sync-Directory -SourceDir "$rocmBin\hipblaslt\library" -DestinationDir (Join-Path $binFull 'hipblaslt\library')
-        $stagedItems += @('.kpack', 'rocblas\library', 'hipblaslt\library')
 
         $legacyCmd = Join-Path $binFull 'cmoss-rocm.cmd'
         if (Test-Path -LiteralPath $legacyCmd) {
@@ -316,15 +291,9 @@ try {
         }
     } else {
         $cudaBin = Join-Path $cudaPath 'bin'
-        $cudaDlls = @(
-            "cudart64_$cudaMajor.dll",
-            "cublas64_$cudaMajor.dll",
-            "cublasLt64_$cudaMajor.dll"
-        )
-        foreach ($dllName in $cudaDlls) {
-            Copy-FileIfChanged -SourcePath (Join-Path $cudaBin $dllName) -DestinationDir $binFull
-            $stagedItems += $dllName
-        }
+        $cudaRuntime = "cudart64_$cudaMajor.dll"
+        Copy-FileIfChanged -SourcePath (Join-Path $cudaBin $cudaRuntime) -DestinationDir $binFull
+        $stagedItems += $cudaRuntime
     }
     Write-Host "Build succeeded (staged runtime in $binDir)."
 
@@ -344,24 +313,12 @@ try {
             if (Test-Path -LiteralPath $licensePath -PathType Leaf) {
                 [IO.Compression.ZipFileExtensions]::CreateEntryFromFile($archive, $licensePath, 'LICENSE', [IO.Compression.CompressionLevel]::Optimal) | Out-Null
             }
+            $vendor = if ($Backend -eq 'CUDA') { 'cutlass' } else { 'rocblas' }
+            $vendorLicense = Join-Path $root "third_party/$vendor/LICENSE.txt"
+            [IO.Compression.ZipFileExtensions]::CreateEntryFromFile($archive, $vendorLicense, "licenses/$vendor.txt", [IO.Compression.CompressionLevel]::Optimal) | Out-Null
             foreach ($relItem in ($stagedItems | Select-Object -Unique)) {
                 $itemPath = Join-Path $binFull $relItem
-                if (Test-Path -LiteralPath $itemPath -PathType Container) {
-                    foreach ($filePath in [IO.Directory]::EnumerateFiles($itemPath, '*', [IO.SearchOption]::AllDirectories)) {
-                        $entryName = $filePath.Substring($binFull.Length).TrimStart('\', '/').Replace('\', '/')
-                        $level = if ($filePath.EndsWith('.zlib', [StringComparison]::OrdinalIgnoreCase)) {
-                            [IO.Compression.CompressionLevel]::NoCompression
-                        } else {
-                            [IO.Compression.CompressionLevel]::Optimal
-                        }
-                        [IO.Compression.ZipFileExtensions]::CreateEntryFromFile($archive, $filePath, $entryName, $level) | Out-Null
-                    }
-                } elseif (Test-Path -LiteralPath $itemPath -PathType Leaf) {
-                    $entryName = $relItem.Replace('\', '/')
-                    [IO.Compression.ZipFileExtensions]::CreateEntryFromFile($archive, $itemPath, $entryName, [IO.Compression.CompressionLevel]::Optimal) | Out-Null
-                } else {
-                    throw "Staged item missing for packaging: $itemPath"
-                }
+                [IO.Compression.ZipFileExtensions]::CreateEntryFromFile($archive, $itemPath, $relItem, [IO.Compression.CompressionLevel]::Optimal) | Out-Null
             }
         } finally {
             $archive.Dispose()

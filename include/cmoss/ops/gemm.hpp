@@ -6,27 +6,16 @@
 
 #include <cstddef>
 #include <cstdint>
-#include <memory>
 
 namespace cmoss {
 
 class VramArena;
 
-class CublasGemmContext {
+class GemmContext {
 public:
-    CublasGemmContext();
-    ~CublasGemmContext();
+    static Result<GemmContext> create();
 
-    CublasGemmContext(const CublasGemmContext&) = delete;
-    CublasGemmContext& operator=(const CublasGemmContext&) = delete;
-    CublasGemmContext(CublasGemmContext&& other) noexcept;
-    CublasGemmContext& operator=(CublasGemmContext&& other) noexcept;
-
-    static Result<CublasGemmContext> create();
-
-    void release();
-
-    // Computes row-major Y[M, N] = X[M, K] @ W[N, K]^T using FP16 Tensor Cores + FP32 accumulation.
+    // Computes row-major Y[M, N] = X[M, K] @ W[N, K]^T with FP16 inputs and FP32 accumulation.
     Status linear_f16_to_f32(
         const void* x_f16,
         const void* w_f16,
@@ -34,8 +23,6 @@ public:
         int64_t M,
         int64_t N,
         int64_t K,
-        void* workspace,
-        size_t workspace_bytes,
         cudaStream_t stream) const;
 
     // Computes row-major Y[M, N] = X[M, K] @ W[N, K]^T in full FP32 (for small/non-multiple-of-8 channels).
@@ -58,8 +45,6 @@ public:
         int64_t M,
         int64_t N,
         int64_t K,
-        void* workspace,
-        size_t workspace_bytes,
         cudaStream_t stream,
         float alpha = 1.0f,
         float beta = 0.0f) const;
@@ -68,14 +53,15 @@ public:
         const float* a, const float* b, bool transpose_b, float* c,
         int64_t M, int64_t N, int64_t K, cudaStream_t stream) const;
 
-    // FP32 inputs, per-row power-of-two scaling, three FP16 TC products.
+    // FP32 inputs, per-row power-of-two scaling, three FP16 products.
     Status linear_dual_f16(
         const float* x, const float* w, float* y, int64_t M, int64_t N, int64_t K,
-        VramArena& arena, void* workspace, size_t workspace_bytes, cudaStream_t stream) const;
+        VramArena& arena, cudaStream_t stream) const;
 
 private:
-    struct Impl;
-    std::unique_ptr<Impl> impl_;
+    Status validate_dimensions(int64_t M, int64_t N, int64_t K) const;
+
+    int compute_capability_ = 0;
 };
 
 namespace cuda_ops {

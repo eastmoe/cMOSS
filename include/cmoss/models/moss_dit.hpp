@@ -143,8 +143,6 @@ private:
     };
 
     struct ScratchContext {
-        void* cublas_ws = nullptr;
-        size_t cublas_ws_bytes = 0;
         void* act_f16 = nullptr;
         float* row_scales = nullptr;
         void* unpacked_f16 = nullptr;
@@ -186,7 +184,7 @@ private:
     const VramArena* graph_arena_ = nullptr;
     mutable std::list<GraphEntry> graphs_;
     mutable size_t graph_replays_ = 0;
-    CublasGemmContext gemm_;
+    GemmContext gemm_;
     bool fused_qkv_ = false;
     bool has_int8_weights_ = false;
     size_t max_unpacked_elems_ = 0;

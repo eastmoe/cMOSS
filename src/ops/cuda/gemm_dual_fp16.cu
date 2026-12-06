@@ -53,9 +53,9 @@ __global__ void restore_product(float* y, const int* x_exp, const int* w_exp, si
 
 } // namespace
 
-Status CublasGemmContext::linear_dual_f16(
+Status GemmContext::linear_dual_f16(
     const float* x, const float* w, float* y, int64_t M, int64_t N, int64_t K,
-    VramArena& arena, void* workspace, size_t workspace_bytes, cudaStream_t stream) const {
+    VramArena& arena, cudaStream_t stream) const {
     if (M <= 0 || N <= 0 || K <= 0) {
         return Status::Error(ErrorCode::InvalidArgument, "Dual FP16 GEMM dimensions must be positive");
     }
@@ -80,11 +80,11 @@ Status CublasGemmContext::linear_dual_f16(
     int *xe, *we;
     CMOSS_RETURN_IF_ERROR(split(x, M, xh, xl, xe));
     CMOSS_RETURN_IF_ERROR(split(w, N, wh, wl, we));
-    CMOSS_RETURN_IF_ERROR(linear_f16_to_f32(xh, wh, y, M, N, K, workspace, workspace_bytes, stream));
+    CMOSS_RETURN_IF_ERROR(linear_f16_to_f32(xh, wh, y, M, N, K, stream));
     CMOSS_RETURN_IF_ERROR(matmul_f16_to_f32(xh, false, wl, true, y, M, N, K,
-        workspace, workspace_bytes, stream, 1.0f / kLowScale, 1.0f));
+        stream, 1.0f / kLowScale, 1.0f));
     CMOSS_RETURN_IF_ERROR(matmul_f16_to_f32(xl, false, wh, true, y, M, N, K,
-        workspace, workspace_bytes, stream, 1.0f / kLowScale, 1.0f));
+        stream, 1.0f / kLowScale, 1.0f));
     const size_t count = static_cast<size_t>(M * N);
     restore_product<<<static_cast<unsigned>((count + kThreads - 1) / kThreads), kThreads, 0, stream>>>(
         y, xe, we, count, static_cast<int>(N));

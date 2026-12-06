@@ -123,8 +123,6 @@ private:
         int64_t H_in,
         int64_t W_in,
         bool upsample_2x,
-        void* cublas_ws,
-        size_t cublas_ws_bytes,
         VramArena& arena,
         cudaStream_t stream) const;
 
@@ -134,8 +132,6 @@ private:
         float* y_nhwc,
         const float* residual_nhwc,
         int64_t num_pixels,
-        void* cublas_ws,
-        size_t cublas_ws_bytes,
         VramArena& arena,
         cudaStream_t stream) const;
 
@@ -146,8 +142,6 @@ private:
         int64_t H,
         int64_t W,
         double* stats_buf,
-        void* cublas_ws,
-        size_t cublas_ws_bytes,
         VramArena& arena,
         cudaStream_t stream) const;
 
@@ -157,12 +151,10 @@ private:
         int64_t H,
         int64_t W,
         double* stats_buf,
-        void* cublas_ws,
-        size_t cublas_ws_bytes,
         VramArena& arena,
         cudaStream_t stream) const;
 
-    CublasGemmContext gemm_;
+    GemmContext gemm_;
     VaePrecision precision_;
     size_t loaded_vram_bytes_ = 0;
     size_t loaded_tensor_count_ = 0;

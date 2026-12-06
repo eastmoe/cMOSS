@@ -105,7 +105,7 @@ private:
     };
 
     Qwen35Config cfg_;
-    CublasGemmContext gemm_;
+    GemmContext gemm_;
     std::string encoder_id_;
 
     const uint8_t* embed_tokens_host_ = nullptr;
