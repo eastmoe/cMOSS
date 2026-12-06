@@ -8,7 +8,8 @@ param(
     [switch]$Clean,
     [switch]$SkipBuild,
     [switch]$SkipGitTag,
-    [switch]$Draft
+    [switch]$Draft,
+    [ValidateSet('All', 'Zip', 'Exe')][string]$AssetTypes = 'All'
 )
 
 $ErrorActionPreference = 'Stop'
@@ -98,9 +99,21 @@ try {
     if (-not (Test-Path -LiteralPath $distFull -PathType Container)) {
         throw "DistDir not found: $distFull"
     }
-    $assets = @(Get-ChildItem -LiteralPath $distFull -Filter "cmoss-$Version-*.zip" -File | Where-Object { $_.Length -gt 0 } | Sort-Object Name)
-    if ($assets.Count -lt ($Backends | Select-Object -Unique).Count) {
-        throw "Expected at least $(($Backends | Select-Object -Unique).Count) release zip(s) matching cmoss-$Version-*.zip in $distFull, found $($assets.Count)."
+    $minAssetsPerType = ($Backends | Select-Object -Unique).Count
+    $assets = @()
+    if ($AssetTypes -in @('All', 'Zip')) {
+        $zips = @(Get-ChildItem -LiteralPath $distFull -Filter "cmoss-$Version-*.zip" -File | Where-Object { $_.Length -gt 0 } | Sort-Object Name)
+        if ($zips.Count -lt $minAssetsPerType) {
+            throw "Expected at least $minAssetsPerType release zip(s) matching cmoss-$Version-*.zip in $distFull, found $($zips.Count)."
+        }
+        $assets += $zips
+    }
+    if ($AssetTypes -in @('All', 'Exe')) {
+        $exes = @(Get-ChildItem -LiteralPath $distFull -Filter "cmoss-$Version-*.exe" -File | Where-Object { $_.Length -gt 0 } | Sort-Object Name)
+        if ($exes.Count -lt $minAssetsPerType) {
+            throw "Expected at least $minAssetsPerType standalone exe(s) matching cmoss-$Version-*.exe in $distFull, found $($exes.Count)."
+        }
+        $assets += $exes
     }
 
     $remoteUrl = (& git remote get-url origin 2>&1 | Out-String).Trim()
@@ -180,12 +193,13 @@ try {
 
             $sizeMb = [math]::Round($asset.Length / 1MB, 2)
             $uploadUrl = "$uploadBase`?name=$([Uri]::EscapeDataString($asset.Name))"
+            $contentType = if ($asset.Extension -ieq '.zip') { 'application/zip' } else { 'application/octet-stream' }
             Write-Host "Uploading $($asset.Name) ($sizeMb MB)..."
             $respJson = & $curlExe --silent --show-error --fail-with-body -K $tempCfg -X POST `
                 -H "Accept: application/vnd.github+json" `
                 -H "X-GitHub-Api-Version: 2022-11-28" `
                 -H "User-Agent: cMOSS-release" `
-                -H "Content-Type: application/zip" `
+                -H "Content-Type: $contentType" `
                 --data-binary "@$($asset.FullName)" `
                 $uploadUrl
             if ($LASTEXITCODE -ne 0) {

@@ -157,12 +157,13 @@ try {
             $rocmVerRaw = (Get-Content -LiteralPath "$RocmPath\.info\version" -Raw).Trim()
         }
         if ($rocmVerRaw -match '(\d+)\.(\d+)') {
-            $platformTag = "win-rocm$($Matches[1])$($Matches[2])"
+            $backendTag = "rocm$($Matches[1])$($Matches[2])"
         } elseif ($RocmPath -match '(\d+)\.(\d+)') {
-            $platformTag = "win-rocm$($Matches[1])$($Matches[2])"
+            $backendTag = "rocm$($Matches[1])$($Matches[2])"
         } else {
-            $platformTag = 'win-rocm'
+            $backendTag = 'rocm'
         }
+        $platformTag = "win-$backendTag"
         $toolchain = "ROCm $RocmPath ($platformTag), $($RocmArch -join ', ')"
     } else {
         $cudaPath = $env:CUDA_PATH
@@ -181,7 +182,8 @@ try {
         } else {
             throw "Could not determine CUDA version from nvcc or CUDA_PATH ($cudaPath)"
         }
-        $platformTag = "win-cu$cudaMajor$cudaMinor"
+        $backendTag = "cu$cudaMajor$cudaMinor"
+        $platformTag = "win-$backendTag"
         $hostCompiler = 'cl.exe'
         $clBase += " /I`"$cudaPath\include`""
         $nvccOpt = if ($Configuration -eq 'Debug') { '-G -O0 -lineinfo' } else { '-O3 -lineinfo' }
@@ -367,6 +369,12 @@ try {
         Move-Item -LiteralPath $zipTmp -Destination $zipPath -Force
         $zipSizeMb = [math]::Round((Get-Item -LiteralPath $zipPath).Length / 1MB, 2)
         Write-Host "Packaged: $zipPath ($zipSizeMb MB)"
+
+        $exeDistName = "cmoss-$Version-$backendTag.exe"
+        $exeDistPath = Join-Path $distFull $exeDistName
+        Copy-Item -LiteralPath (Join-Path $binFull 'cmoss.exe') -Destination $exeDistPath -Force
+        $exeSizeMb = [math]::Round((Get-Item -LiteralPath $exeDistPath).Length / 1MB, 2)
+        Write-Host "Staged standalone exe: $exeDistPath ($exeSizeMb MB)"
     }
 } finally {
     Pop-Location
