@@ -18,3 +18,17 @@ cMOSS 是一个专为 MOSS-Image 打造的本地文生图推理程序，内置�
 ## 当前局限
 
 目前仅支持 Windows 平台 + CUDA 环境下的 `sm_70` 架构显卡，且仅支持 INT8 量化模型。
+
+## 界面预览
+
+### 创作界面（浅色 / 深色）
+
+![创作界面（浅色）](docs/screenshots/webui-studio-light.png)
+
+![创作界面（深色）](docs/screenshots/webui-studio-dark.png)
+
+### 图库与参数详情
+
+![服务端图库](docs/screenshots/webui-gallery.png)
+
+![图像详情与参数](docs/screenshots/webui-detail.png)
