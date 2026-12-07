@@ -6,7 +6,6 @@
 #include "cmoss/format/mmap_file.hpp"
 
 #include <cstdint>
-#include <memory>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -20,8 +19,8 @@ public:
 
     static Result<SafetensorsReader> open(const std::string& utf8_path);
 
-    const std::string& path() const { return path_; }
-    uint64_t file_size() const { return file_size_; }
+    const std::string& path() const { return mmap_.path(); }
+    uint64_t file_size() const { return mmap_.size(); }
     uint64_t header_size() const { return header_size_; }
     uint64_t data_base_offset() const { return data_base_offset_; }
     uint64_t total_tensor_bytes() const;
@@ -37,13 +36,10 @@ public:
     std::unordered_map<DType, size_t> dtype_counts() const;
     Result<std::unordered_map<std::string, ComfyQuantMeta>> extract_comfy_quant_map() const;
     Result<KohakuFp16FixMeta> detect_kohaku_fp16_fix() const;
-    bool cache_in_pageable_ram();
+    bool cache_in_pageable_ram() { return mmap_.cache_in_pageable_ram(); }
 
 private:
     MmapFile mmap_;
-    std::unique_ptr<uint8_t[]> cached_bytes_;
-    std::string path_;
-    uint64_t file_size_ = 0;
     uint64_t header_size_ = 0;
     uint64_t data_base_offset_ = 0;
     std::vector<TensorDesc> tensors_;

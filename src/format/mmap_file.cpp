@@ -2,6 +2,8 @@
 
 #include <windows.h>
 
+#include <cstring>
+#include <new>
 #include <sstream>
 #include <utility>
 #include <vector>
@@ -46,7 +48,8 @@ MmapFile::MmapFile(MmapFile&& other) noexcept
       mapping_handle_(other.mapping_handle_),
       view_(other.view_),
       size_(other.size_),
-      path_(std::move(other.path_)) {
+      path_(std::move(other.path_)),
+      cached_bytes_(std::move(other.cached_bytes_)) {
     other.file_handle_ = nullptr;
     other.mapping_handle_ = nullptr;
     other.view_ = nullptr;
@@ -61,6 +64,7 @@ MmapFile& MmapFile::operator=(MmapFile&& other) noexcept {
         view_ = other.view_;
         size_ = other.size_;
         path_ = std::move(other.path_);
+        cached_bytes_ = std::move(other.cached_bytes_);
         other.file_handle_ = nullptr;
         other.mapping_handle_ = nullptr;
         other.view_ = nullptr;
@@ -82,7 +86,21 @@ void MmapFile::close() {
         CloseHandle(static_cast<HANDLE>(file_handle_));
         file_handle_ = nullptr;
     }
+    cached_bytes_.reset();
     size_ = 0;
+}
+
+bool MmapFile::cache_in_pageable_ram() {
+    if (cached_bytes_) return true;
+    if (!view_) return false;
+    const uint64_t bytes = size_;
+    auto copy = std::unique_ptr<uint8_t[]>(new (std::nothrow) uint8_t[static_cast<size_t>(bytes)]);
+    if (!copy) return false;
+    std::memcpy(copy.get(), view_, static_cast<size_t>(bytes));
+    close();
+    size_ = bytes;
+    cached_bytes_ = std::move(copy);
+    return true;
 }
 
 Result<MmapFile> MmapFile::open(const std::string& utf8_path) {

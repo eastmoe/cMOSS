@@ -3,6 +3,7 @@
 #include "cmoss/core/status.hpp"
 #include "cmoss/format/lora.hpp"
 #include "cmoss/format/safetensors.hpp"
+#include "cmoss/format/gguf.hpp"
 #include "cmoss/memory/pinned_pool.hpp"
 #include "cmoss/memory/vram_arena.hpp"
 #include "cmoss/ops/gemm.hpp"
@@ -47,6 +48,11 @@ public:
 
     Status load(
         const SafetensorsReader& reader,
+        VramArena& arena,
+        PinnedStagingPool& staging,
+        cudaStream_t stream = nullptr);
+    Status load(
+        const GgufReader& reader,
         VramArena& arena,
         PinnedStagingPool& staging,
         cudaStream_t stream = nullptr);
@@ -111,6 +117,8 @@ private:
         void* weight_f16_mut = nullptr;
         const void* weight_non_native = nullptr;
         const int8_t* weight_i8 = nullptr;
+        const uint8_t* weight_gguf = nullptr;
+        GgmlType gguf_type = GgmlType::F32;
         const float* weight_scale = nullptr;
         FloatVector bias;
         std::vector<BypassAdapter> bypass_loras;
@@ -167,6 +175,14 @@ private:
         cudaGraphExec_t exec = nullptr;
         bool capture_failed = false;
     };
+
+    template <typename Lookup>
+    Status load_weights(
+        const Lookup& find,
+        const std::unordered_map<std::string, ComfyQuantMeta>& cq_map,
+        VramArena& arena,
+        PinnedStagingPool& staging,
+        cudaStream_t stream);
 
     Status run_linear(
         const LinearWeight& w,

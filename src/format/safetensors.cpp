@@ -17,8 +17,6 @@ Result<SafetensorsReader> SafetensorsReader::open(const std::string& utf8_path) 
 
     SafetensorsReader reader;
     reader.mmap_ = std::move(mmap_res).value();
-    reader.path_ = utf8_path;
-    reader.file_size_ = reader.mmap_.size();
 
     if (reader.mmap_.size() < 8) {
         return Status::Error(ErrorCode::ParseError, "Safetensors file too small (< 8 bytes): " + utf8_path);
@@ -144,18 +142,7 @@ const TensorDesc* SafetensorsReader::find(std::string_view name) const {
 }
 
 const uint8_t* SafetensorsReader::tensor_data(const TensorDesc& desc) const {
-    const auto* data = cached_bytes_ ? cached_bytes_.get() : mmap_.data();
-    return data + data_base_offset_ + desc.byte_offset;
-}
-
-bool SafetensorsReader::cache_in_pageable_ram() {
-    if (cached_bytes_) return true;
-    auto bytes = std::unique_ptr<uint8_t[]>(new (std::nothrow) uint8_t[static_cast<size_t>(file_size_)]);
-    if (!bytes) return false;
-    std::memcpy(bytes.get(), mmap_.data(), static_cast<size_t>(file_size_));
-    mmap_ = MmapFile{};
-    cached_bytes_ = std::move(bytes);
-    return true;
+    return mmap_.data() + data_base_offset_ + desc.byte_offset;
 }
 
 Result<std::string_view> SafetensorsReader::tensor_as_string(std::string_view name) const {

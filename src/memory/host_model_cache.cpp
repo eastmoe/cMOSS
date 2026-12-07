@@ -7,7 +7,8 @@
 
 namespace cmoss {
 
-Result<HostModelCache::Model> HostModelCache::open(const std::string& path, HostModelPolicy policy) {
+template <typename Reader>
+Result<HostModelCache::Model<Reader>> HostModelCache::open(const std::string& path, HostModelPolicy policy) {
     if (policy == HostModelPolicy::OnDemandMmap && !entries_.empty()) {
         entries_.clear();
         resident_bytes_ = 0;
@@ -23,28 +24,29 @@ Result<HostModelCache::Model> HostModelCache::open(const std::string& path, Host
 
     auto found = std::find_if(entries_.begin(), entries_.end(), [&](const Entry& entry) { return entry.path == canonical; });
     if (found != entries_.end()) {
-        if (found->modified != modified || found->model.reader->file_size() != bytes) {
-            resident_bytes_ -= found->model.reader->file_size();
+        const auto* cached = std::get_if<Model<Reader>>(&found->model);
+        if (!cached || found->modified != modified || found->bytes != bytes) {
+            resident_bytes_ -= found->bytes;
             entries_.erase(found);
         } else {
             entries_.splice(entries_.begin(), entries_, found);
-            return entries_.front().model;
+            return *cached;
         }
     }
 
-    auto opened = SafetensorsReader::open(path);
+    auto opened = Reader::open(path);
     if (!opened.ok()) return opened.status();
     if (opened.value().file_size() != bytes || std::filesystem::last_write_time(canonical, error) != modified || error) {
         return Status::Error(ErrorCode::IoError, "Model changed while opening: " + path);
     }
-    auto reader = std::make_shared<SafetensorsReader>(std::move(opened).value());
+    auto reader = std::make_shared<Reader>(std::move(opened).value());
     auto utf8 = canonical.u8string();
-    Model model{reader, std::string(utf8.begin(), utf8.end()) + ":" + std::to_string(bytes) +
-                        ":" + std::to_string(modified.time_since_epoch().count())};
+    Model<Reader> model{reader, std::string(utf8.begin(), utf8.end()) + ":" + std::to_string(bytes) +
+                                ":" + std::to_string(modified.time_since_epoch().count())};
     if (policy == HostModelPolicy::OnDemandMmap || bytes > budget_) return model;
 
     while (!entries_.empty() && bytes > budget_ - resident_bytes_) {
-        resident_bytes_ -= entries_.back().model.reader->file_size();
+        resident_bytes_ -= entries_.back().bytes;
         entries_.pop_back();
     }
     MEMORYSTATUSEX memory{};
@@ -54,11 +56,16 @@ Result<HostModelCache::Model> HostModelCache::open(const std::string& path, Host
         bytes <= memory.ullAvailPhys - reserve && bytes <= memory.ullAvailPageFile) {
         ScopedNvtxRange range("Model copy to pageable host RAM");
         if (reader->cache_in_pageable_ram()) {
-            entries_.push_front({canonical, modified, model});
+            entries_.push_front({canonical, modified, bytes, model});
             resident_bytes_ += bytes;
         }
     }
     return model;
 }
+
+template Result<HostModelCache::Model<SafetensorsReader>> HostModelCache::open(
+    const std::string&, HostModelPolicy);
+template Result<HostModelCache::Model<GgufReader>> HostModelCache::open(
+    const std::string&, HostModelPolicy);
 
 } // namespace cmoss

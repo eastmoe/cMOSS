@@ -2,6 +2,7 @@
 #include "cmoss/core/types.hpp"
 
 #include <cstring>
+#include <limits>
 #include <sstream>
 
 namespace cmoss {
@@ -138,9 +139,14 @@ Result<uint64_t> ggml_tensor_nbytes(GgmlType type, const std::vector<uint64_t>& 
             << " for type " << ggml_type_name(type);
         return Status::Error(ErrorCode::ParseError, oss.str());
     }
-    uint64_t nbytes = (dims[0] / bs) * ts;
-    for (size_t i = 1; i < dims.size(); ++i) {
-        nbytes *= dims[i];
+    uint64_t nbytes = ts;
+    for (size_t i = 0; i < dims.size(); ++i) {
+        const uint64_t blocks = i == 0 ? dims[i] / bs : dims[i];
+        if (blocks == 0 || dims[i] > static_cast<uint64_t>(std::numeric_limits<int64_t>::max()) ||
+            nbytes > std::numeric_limits<uint64_t>::max() / blocks) {
+            return Status::Error(ErrorCode::ParseError, "Invalid GGUF tensor dimensions");
+        }
+        nbytes *= blocks;
     }
     return nbytes;
 }

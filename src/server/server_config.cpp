@@ -120,7 +120,7 @@ Status write_commented_ini(const fs::path& ini_file, const ServerConfig& cfg) {
         << "# 【填文件地址，可选】默认 DiT 模型文件的完整路径，或相对于 dit_dir 的文件名；留空则从 dit_dir 自动选择\n"
         << "# 示例: C:\\models\\diffusion_models\\moss_image_sft_int8_convrot.safetensors\n"
         << "default_dit_path = " << cfg.paths.default_dit_path << "\n"
-        << "# 【填目录路径】文本编码器 (Qwen3.5-9B) 所在文件夹（扫描其中的 .safetensors / .gguf），示例: C:\\models\\text_encoders\n"
+        << "# 【填目录路径】文本编码器 (Qwen3.5-9B) 所在文件夹（扫描其中的 .safetensors），示例: C:\\models\\text_encoders\n"
         << "te_dir = " << cfg.paths.te_dir << "\n"
         << "# 【填文件地址，可选】默认文本编码器 (TE) 模型文件的完整路径，或相对于 te_dir 的文件名；留空则从 te_dir 自动选择\n"
         << "# 示例: C:\\models\\text_encoders\\qwen3.5-9b.safetensors\n"
@@ -344,7 +344,7 @@ Status validate_required_models(
 
     const std::vector<RequiredGroup> groups = {
         {"扩散模型 (DiT)", "dit_dir", "default_dit_path", paths.dit_dir, paths.default_dit_path, {".safetensors", ".gguf"}, ".safetensors / .gguf", dit_count},
-        {"文本编码器 (TE)", "te_dir", "default_te_path", paths.te_dir, paths.default_te_path, {".safetensors", ".gguf"}, ".safetensors / .gguf", te_count},
+        {"文本编码器 (TE)", "te_dir", "default_te_path", paths.te_dir, paths.default_te_path, {".safetensors"}, ".safetensors", te_count},
         {"VAE 解码器", "vae_dir", "default_vae_path", paths.vae_dir, paths.default_vae_path, {".safetensors"}, ".safetensors", vae_count},
     };
 

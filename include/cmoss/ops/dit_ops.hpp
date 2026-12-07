@@ -9,6 +9,8 @@
 #include <cstdint>
 
 namespace cmoss {
+enum class GgmlType : uint32_t;
+
 namespace cuda_ops {
 
 // Regular Hadamard-256 transform (ConvRot) + per-row dynamic FP16 scaling.
@@ -25,6 +27,13 @@ Status dequant_i8_to_f16_raw(
     const int8_t* w_i8,
     void* w_f16,
     size_t n,
+    cudaStream_t stream);
+
+Status dequant_gguf_to_f16(
+    const uint8_t* packed,
+    void* out_f16,
+    size_t numel,
+    GgmlType type,
     cudaStream_t stream);
 
 // Post-GEMM scaling: y[m, n] *= row_scales[m] * col_scales[n].

@@ -191,7 +191,7 @@ ModelRegistry::ModelRegistry(ServerPathsConfig cfg)
 
 void ModelRegistry::scan() {
     auto dits = scan_model_dir(cfg_.dit_dir, {".safetensors", ".gguf"}, cfg_.default_dit_path, "moss_image_sft_int8_convrot");
-    auto tes = scan_model_dir(cfg_.te_dir, {".safetensors", ".gguf"}, cfg_.default_te_path, "qwen3.5-9b");
+    auto tes = scan_model_dir(cfg_.te_dir, {".safetensors"}, cfg_.default_te_path, "qwen3.5-9b");
     auto vaes = scan_model_dir(cfg_.vae_dir, {".safetensors"}, cfg_.default_vae_path, "flux2-vae.safetensors");
 
     std::vector<LoraItem> loras;

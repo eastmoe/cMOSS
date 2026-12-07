@@ -46,7 +46,7 @@ struct GenerateRequest {
 
     std::string output_path;          // Optional; if empty, writes to output_root/YYYY-MM-DD/YYYYMMDD_HHMMSS_<seed>.png
     std::string output_root = "outputs";
-    double vram_budget_gb = 0.0;      // 0 = auto (up to 24 GiB leaving >= 2 GiB free)
+    double vram_budget_gb = 0.0;      // 0 = auto (up to 24 GiB with device-dependent headroom)
 };
 
 struct GenerateResult {

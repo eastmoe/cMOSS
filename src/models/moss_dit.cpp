@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <optional>
 #include <unordered_set>
 
 namespace cmoss {
@@ -15,6 +16,18 @@ namespace cmoss {
 namespace {
 
 constexpr int64_t kMaxLinearChunk = 8192;
+
+struct DiTTensor {
+    const uint8_t* data = nullptr;
+    size_t bytes = 0;
+    std::vector<int64_t> shape;
+    DType dtype = DType::Unknown;
+    std::optional<GgmlType> gguf_type;
+};
+
+bool is_float_weight(DType dtype) {
+    return dtype == DType::F16 || dtype == DType::BF16 || dtype == DType::F32;
+}
 
 Status upload_chunked(
     const uint8_t* host_src,
@@ -41,37 +54,6 @@ Status upload_chunked(
         off += chunk;
     }
     return Status::Ok();
-}
-
-Result<void*> upload_float_tensor(
-    const SafetensorsReader& reader,
-    const std::string& name,
-    const std::vector<int64_t>& expected_shape,
-    VramArena& arena,
-    PinnedStagingPool& staging,
-    size_t& loaded_bytes,
-    size_t& loaded_count,
-    cudaStream_t stream) {
-    const TensorDesc* desc = reader.find(name);
-    if (!desc) {
-        return Status::Error(ErrorCode::InvalidArgument, "Missing tensor in MOSS-Image DiT: " + name);
-    }
-    if (desc->shape != expected_shape) {
-        return Status::Error(ErrorCode::ParseError, "Shape mismatch for '" + name + "': got " + desc->shape_str());
-    }
-
-    if (desc->dtype != DType::F16 && desc->dtype != DType::BF16 && desc->dtype != DType::F32) {
-        return Status::Error(ErrorCode::ParseError, "Unsupported float tensor dtype for '" + name + "'");
-    }
-    const size_t dst_bytes = static_cast<size_t>(desc->byte_size);
-    auto dst_res = arena.allocate_persistent(dst_bytes, 256);
-    if (!dst_res.ok()) return dst_res.status();
-    void* dst = dst_res.value();
-
-    CMOSS_RETURN_IF_ERROR(upload_chunked(reader.tensor_data(*desc), dst_bytes, dst, staging, stream));
-    loaded_bytes += dst_bytes;
-    ++loaded_count;
-    return dst;
 }
 
 void build_timestep_embedding_256(float sigma, std::vector<float>& out_256) {
@@ -132,6 +114,47 @@ Status MossDiT::load(
     VramArena& arena,
     PinnedStagingPool& staging,
     cudaStream_t stream) {
+    auto cq_map = reader.extract_comfy_quant_map();
+    if (!cq_map.ok()) return cq_map.status();
+    auto find = [&](const std::string& name) -> std::optional<DiTTensor> {
+        const auto* tensor = reader.find(name);
+        if (!tensor) return std::nullopt;
+        return DiTTensor{reader.tensor_data(*tensor), tensor->byte_size, tensor->shape, tensor->dtype, std::nullopt};
+    };
+    return load_weights(find, cq_map.value(), arena, staging, stream);
+}
+
+Status MossDiT::load(
+    const GgufReader& reader,
+    VramArena& arena,
+    PinnedStagingPool& staging,
+    cudaStream_t stream) {
+    auto find = [&](const std::string& name) -> std::optional<DiTTensor> {
+        const auto* tensor = reader.find_tensor(name);
+        if (!tensor) return std::nullopt;
+        DiTTensor result;
+        result.data = reader.tensor_data(*tensor);
+        result.bytes = tensor->byte_size;
+        // GGML lists the innermost dimension first. Tensor bytes are already row major.
+        result.shape.assign(tensor->dims.rbegin(), tensor->dims.rend());
+        switch (tensor->type) {
+            case GgmlType::F32: result.dtype = DType::F32; break;
+            case GgmlType::F16: result.dtype = DType::F16; break;
+            case GgmlType::BF16: result.dtype = DType::BF16; break;
+            default: result.gguf_type = tensor->type; break;
+        }
+        return result;
+    };
+    return load_weights(find, {}, arena, staging, stream);
+}
+
+template <typename Lookup>
+Status MossDiT::load_weights(
+    const Lookup& find,
+    const std::unordered_map<std::string, ComfyQuantMeta>& cq_map,
+    VramArena& arena,
+    PinnedStagingPool& staging,
+    cudaStream_t stream) {
     ScopedNvtxRange range("DiT model upload");
     ScopedTimer timer;
     auto dispatcher = SMDispatcher::current();
@@ -146,7 +169,7 @@ Status MossDiT::load(
     if (!gemm_res.ok()) return gemm_res.status();
     gemm_ = std::move(gemm_res).value();
 
-    fused_qkv_ = (reader.find("layers.0.proj.qkv.weight") != nullptr);
+    fused_qkv_ = find("layers.0.proj.qkv.weight").has_value();
     has_int8_weights_ = false;
     max_unpacked_elems_ = max_weight_rows_ = 0;
     loaded_vram_bytes_ = 0;
@@ -155,14 +178,47 @@ Status MossDiT::load(
     lora_bypass_count_ = 0;
     max_lora_out_ = max_lora_rank_ = 0;
 
-    auto cq_res = reader.extract_comfy_quant_map();
-    if (!cq_res.ok()) return cq_res.status();
-    const auto& cq_map = cq_res.value();
+    auto upload = [&](const DiTTensor& tensor) -> Result<void*> {
+        auto dst = arena.allocate_persistent(tensor.bytes, 256);
+        if (!dst.ok()) return dst.status();
+        CMOSS_RETURN_IF_ERROR(upload_chunked(tensor.data, tensor.bytes, dst.value(), staging, stream));
+        loaded_vram_bytes_ += tensor.bytes;
+        ++loaded_tensor_count_;
+        return dst.value();
+    };
 
+    auto upload_vector = [&](const DiTTensor& tensor, const std::string& name, int64_t len, FloatVector& out) -> Status {
+        if (tensor.shape != std::vector<int64_t>{len} || !is_float_weight(tensor.dtype)) {
+            return Status::Error(ErrorCode::ParseError, "Invalid DiT vector: " + name);
+        }
+        auto dst = upload(tensor);
+        if (!dst.ok()) return dst.status();
+        out = {dst.value(), tensor.dtype};
+        return Status::Ok();
+    };
     auto load_vector = [&](const std::string& name, int64_t len, FloatVector& out) -> Status {
-        auto r = upload_float_tensor(reader, name, {len}, arena, staging, loaded_vram_bytes_, loaded_tensor_count_, stream);
-        if (!r.ok()) return r.status();
-        out = {r.value(), reader.find(name)->dtype};
+        auto tensor = find(name);
+        if (!tensor) return Status::Error(ErrorCode::InvalidArgument, "Missing tensor in MOSS-Image DiT: " + name);
+        return upload_vector(*tensor, name, len, out);
+    };
+
+    auto upload_gguf = [&](const DiTTensor& tensor, const std::string& name, LinearWeight& lw) -> Status {
+        const GgmlType type = *tensor.gguf_type;
+        switch (type) {
+            case GgmlType::Q4_0:
+            case GgmlType::Q8_0:
+            case GgmlType::Q4_K:
+            case GgmlType::Q6_K:
+                break;
+            default:
+                return Status::Error(ErrorCode::ParseError, "Unsupported GGUF DiT weight type " +
+                    std::string(ggml_type_name(type)) + " for " + name);
+        }
+        auto dst = upload(tensor);
+        if (!dst.ok()) return dst.status();
+        lw.weight_gguf = static_cast<const uint8_t*>(dst.value());
+        lw.gguf_type = type;
+        max_unpacked_elems_ = std::max(max_unpacked_elems_, static_cast<size_t>(lw.out_features * lw.in_features));
         return Status::Ok();
     };
 
@@ -172,16 +228,18 @@ Status MossDiT::load(
         lw.in_features = in_f;
 
         const std::string w_name = prefix + ".weight";
-        const TensorDesc* w_desc = reader.find(w_name);
+        const auto w_desc = find(w_name);
         if (!w_desc) {
             return Status::Error(ErrorCode::InvalidArgument, "Missing DiT linear weight: " + w_name);
         }
         if (w_desc->shape != std::vector<int64_t>{out_f, in_f}) {
-            return Status::Error(ErrorCode::ParseError, "Shape mismatch for " + w_name + ": " + w_desc->shape_str());
+            return Status::Error(ErrorCode::ParseError, "Shape mismatch for " + w_name);
         }
 
         lw.dtype = w_desc->dtype;
-        if (w_desc->dtype == DType::I8) {
+        if (w_desc->gguf_type) {
+            CMOSS_RETURN_IF_ERROR(upload_gguf(*w_desc, w_name, lw));
+        } else if (w_desc->dtype == DType::I8) {
             const auto cq_it = cq_map.find(prefix);
             if (cq_it == cq_map.end() || cq_it->second.format != "int8_tensorwise") {
                 return Status::Error(ErrorCode::ParseError, "Missing int8_tensorwise comfy_quant for " + prefix);
@@ -195,29 +253,23 @@ Status MossDiT::load(
             has_int8_weights_ = true;
             max_unpacked_elems_ = std::max(max_unpacked_elems_, static_cast<size_t>(out_f * in_f));
 
-            const size_t w_bytes = static_cast<size_t>(w_desc->byte_size);
-            auto w_dst = arena.allocate_persistent(w_bytes, 256);
+            auto w_dst = upload(*w_desc);
             if (!w_dst.ok()) return w_dst.status();
-            CMOSS_RETURN_IF_ERROR(upload_chunked(reader.tensor_data(*w_desc), w_bytes, w_dst.value(), staging, stream));
             lw.weight_i8 = static_cast<const int8_t*>(w_dst.value());
-            loaded_vram_bytes_ += w_bytes;
-            ++loaded_tensor_count_;
 
             const std::string sc_name = prefix + ".weight_scale";
-            const TensorDesc* sc_desc = reader.find(sc_name);
-            if (!sc_desc || sc_desc->dtype != DType::F32 || sc_desc->numel() != out_f) {
+            const auto sc_desc = find(sc_name);
+            if (!sc_desc || sc_desc->dtype != DType::F32 || sc_desc->bytes != out_f * sizeof(float)) {
                 return Status::Error(ErrorCode::ParseError, "Invalid weight_scale for " + prefix);
             }
-            const size_t sc_bytes = static_cast<size_t>(sc_desc->byte_size);
-            auto sc_dst = arena.allocate_persistent(sc_bytes, 256);
+            auto sc_dst = upload(*sc_desc);
             if (!sc_dst.ok()) return sc_dst.status();
-            CMOSS_RETURN_IF_ERROR(upload_chunked(reader.tensor_data(*sc_desc), sc_bytes, sc_dst.value(), staging, stream));
             lw.weight_scale = static_cast<const float*>(sc_dst.value());
-            loaded_vram_bytes_ += sc_bytes;
-            ++loaded_tensor_count_;
         } else {
-            auto dst = upload_float_tensor(
-                reader, w_name, {out_f, in_f}, arena, staging, loaded_vram_bytes_, loaded_tensor_count_, stream);
+            if (!is_float_weight(w_desc->dtype)) {
+                return Status::Error(ErrorCode::ParseError, "Unsupported DiT weight dtype for " + w_name);
+            }
+            auto dst = upload(*w_desc);
             if (!dst.ok()) return dst.status();
             if (w_desc->dtype == DType::F16) {
                 lw.weight_f16_mut = dst.value();
@@ -230,8 +282,8 @@ Status MossDiT::load(
 
         if (has_bias) {
             const std::string b_name = prefix + ".bias";
-            if (reader.find(b_name)) {
-                CMOSS_RETURN_IF_ERROR(load_vector(b_name, out_f, lw.bias));
+            if (const auto bias = find(b_name)) {
+                CMOSS_RETURN_IF_ERROR(upload_vector(*bias, b_name, out_f, lw.bias));
             }
         }
         return Status::Ok();
@@ -369,7 +421,7 @@ Status MossDiT::apply_lora(
             CMOSS_CHECK_CUDA(cudaStreamSynchronize(stream));
             ++lora_merged_count_;
         } else {
-            // Low-rank bypass adapter for quantized INT8-ConvRot layers
+            // Low-rank bypass for weights that are unpacked at inference time.
             auto d_down = arena.allocate_persistent(down_bytes, 256);
             auto d_up = arena.allocate_persistent(up_bytes, 256);
             if (!d_down.ok() || !d_up.ok()) return Status::Error(ErrorCode::OutOfMemory, "LoRA bypass persistent OOM");
@@ -411,6 +463,11 @@ Status MossDiT::run_linear(
         ScopedNvtxRange range("DiT INT8 weight unpack");
         CMOSS_RETURN_IF_ERROR(cuda_ops::dequant_i8_to_f16_raw(
             w.weight_i8, sc.unpacked_f16, static_cast<size_t>(w.out_features * w.in_features), stream));
+        weight = sc.unpacked_f16;
+    } else if (w.weight_gguf) {
+        ScopedNvtxRange range("DiT GGUF weight unpack");
+        CMOSS_RETURN_IF_ERROR(cuda_ops::dequant_gguf_to_f16(w.weight_gguf, sc.unpacked_f16,
+            static_cast<size_t>(w.out_features * w.in_features), w.gguf_type, stream));
         weight = sc.unpacked_f16;
     } else if (w.weight_non_native) {
         ScopedNvtxRange range("DiT BF16 or FP32 weight conversion");

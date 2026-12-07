@@ -15,6 +15,7 @@
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
+#include <cctype>
 #include <chrono>
 #include <cmath>
 #include <ctime>
@@ -96,8 +97,10 @@ Result<size_t> available_vram(double budget_gb, size_t resident_bytes) {
     if (resident_bytes >= limit || free_bytes < 2) {
         return Status::Error(ErrorCode::OutOfMemory, "No VRAM available within the configured budget");
     }
-    const size_t safe_free = free_bytes > 2 * gib ? free_bytes - 2 * gib : free_bytes * 85 / 100;
-    return std::min(limit - resident_bytes, safe_free);
+    // Leave room for the driver and allocations outside the arena. A fixed 2 GiB
+    // reserve on an 8 GiB card can leave less space than the INT8 DiT weights alone.
+    const size_t reserve = std::min({2 * gib, total_bytes / 16, free_bytes / 8});
+    return std::min(limit - resident_bytes, free_bytes - reserve);
 }
 
 Result<VramArena> create_workspace(double budget_gb, size_t resident_bytes) {
@@ -110,6 +113,12 @@ Result<VramArena> create_workspace(double budget_gb, size_t resident_bytes) {
             return arena;
         }
     }
+}
+
+bool is_gguf_path(const std::string& path) {
+    auto ext = std::filesystem::path(std::u8string(path.begin(), path.end())).extension().u8string();
+    for (auto& c : ext) c = static_cast<char8_t>(std::tolower(static_cast<unsigned char>(c)));
+    return ext == u8".gguf";
 }
 
 } // namespace
@@ -156,18 +165,22 @@ Status MossPipeline::generate(
     auto resident_bytes = [&]() -> size_t {
         return resident_dit_ ? resident_dit_->weights.capacity_bytes() : 0;
     };
-    auto with_workspace = [&](const auto& run) -> Status {
-        auto result = create_workspace(req.vram_budget_gb, resident_bytes());
+    auto with_workspace = [&](const char* name, const auto& run) -> Status {
+        const size_t resident = resident_bytes();
+        auto result = create_workspace(req.vram_budget_gb, resident);
         if (!result.ok()) return result.status();
         auto arena = std::move(result).value();
+        constexpr double gib = 1ULL << 30;
+        CMOSS_LOG_INFO(name, ": arena capacity ", arena.capacity_bytes() / gib,
+                       " GiB, resident DiT weights ", resident / gib, " GiB");
         return run(arena);
     };
     auto run_stage = [&](const char* name, const auto& run) -> Status {
-        auto status = with_workspace(run);
+        auto status = with_workspace(name, run);
         if (status.code() == ErrorCode::OutOfMemory && resident_dit_) {
             CMOSS_LOG_INFO(name, ": releasing resident DiT weights and retrying after OOM");
             resident_dit_.reset();
-            status = with_workspace(run);
+            status = with_workspace(name, run);
         }
         if (!status.ok() && status.code() != ErrorCode::Cancelled) {
             return Status::Error(status.code(), std::string(name) + ": " + status.message());
@@ -237,89 +250,93 @@ Status MossPipeline::generate(
     }
 
     // -------------------------------------------------------------------------
-    // Stage 2: MOSS-Image 5B DiT + Flow Matching Sampling
+    // Stage 2: MOSS-Image 5B DiT + Flow Matching Sampling (TE arena has been freed)
     // -------------------------------------------------------------------------
     std::vector<float> latent_nchw;
     {
         ScopedNvtxRange range("Stage 2 MOSS DiT");
         ScopedTimer dit_timer;
         CMOSS_RETURN_IF_ERROR(check_stage(PipelineStage::LoadingDiT, "Loading MOSS-Image 5B DiT"));
-        auto dit_st_res = host_models_.open(req.dit_path, req.host_model_policy);
-        if (!dit_st_res.ok()) return dit_st_res.status();
-        const auto& dit_source = dit_st_res.value();
-        if (resident_dit_ && resident_dit_->revision != dit_source.revision) resident_dit_.reset();
-        const bool cache_hit = static_cast<bool>(resident_dit_);
-        if (can_cache_dit && !resident_dit_) {
-            const auto& reader = *dit_source.reader;
-            // DiT keeps its stored weight dtype and uses 256-byte alignment for each tensor.
-            const size_t weight_bytes = reader.total_tensor_bytes() + reader.tensors().size() * 255;
-            auto capacity = available_vram(req.vram_budget_gb, 0);
-            if (capacity.ok() && weight_bytes > 0 && weight_bytes < capacity.value()) {
-                auto weights = VramArena::create(weight_bytes);
-                if (weights.ok()) {
-                    auto candidate = std::make_unique<ResidentDiT>(
-                        std::move(weights).value(), dit_opts, req.dit_path, dit_source.revision);
-                    const auto status = candidate->model.load(reader, candidate->weights, staging);
-                    if (status.ok()) resident_dit_ = std::move(candidate);
-                    else if (status.code() != ErrorCode::OutOfMemory) return status;
-                } else if (weights.status().code() != ErrorCode::OutOfMemory) {
-                    return weights.status();
+        auto run_dit = [&](const auto& source) -> Status {
+            if (!source.ok()) return source.status();
+            const auto& reader = *source.value().reader;
+            const auto& revision = source.value().revision;
+            if (resident_dit_ && resident_dit_->revision != revision) resident_dit_.reset();
+            const bool cache_hit = static_cast<bool>(resident_dit_);
+            if (can_cache_dit && !resident_dit_) {
+                // DiT keeps its stored weight dtype and uses 256-byte alignment for each tensor.
+                const size_t weight_bytes = reader.total_tensor_bytes() + reader.tensors().size() * 255;
+                auto capacity = available_vram(req.vram_budget_gb, 0);
+                if (capacity.ok() && weight_bytes > 0 && weight_bytes < capacity.value()) {
+                    auto weights = VramArena::create(weight_bytes);
+                    if (weights.ok()) {
+                        auto candidate = std::make_unique<ResidentDiT>(
+                            std::move(weights).value(), dit_opts, req.dit_path, revision);
+                        const auto status = candidate->model.load(reader, candidate->weights, staging);
+                        if (status.ok()) resident_dit_ = std::move(candidate);
+                        else if (status.code() != ErrorCode::OutOfMemory) return status;
+                    } else if (weights.status().code() != ErrorCode::OutOfMemory) {
+                        return weights.status();
+                    }
                 }
             }
-        }
 
-        ConditioningSet conds;
-        conds.pos = emb_pos.data.data();
-        conds.pos_len = emb_pos.seq_len;
-        if (need_qual) {
-            conds.qual = emb_qual.data.data();
-            conds.qual_len = emb_qual.seq_len;
-        }
-        if (need_neg) {
-            conds.neg = emb_neg.data.data();
-            conds.neg_len = emb_neg.seq_len;
-        }
+            ConditioningSet conds;
+            conds.pos = emb_pos.data.data();
+            conds.pos_len = emb_pos.seq_len;
+            if (need_qual) {
+                conds.qual = emb_qual.data.data();
+                conds.qual_len = emb_qual.seq_len;
+            }
+            if (need_neg) {
+                conds.neg = emb_neg.data.data();
+                conds.neg_len = emb_neg.seq_len;
+            }
 
-        StepCallback wrapped_step_cb;
-        if (step_cb || cancel_flag) {
-            wrapped_step_cb = [&](int step, int total_steps, float sigma, const std::vector<float>& latent) -> bool {
-                if (cancel_flag && cancel_flag->load(std::memory_order_relaxed)) {
-                    return false;
-                }
-                return step_cb ? step_cb(step, total_steps, sigma, latent) : true;
+            StepCallback wrapped_step_cb;
+            if (step_cb || cancel_flag) {
+                wrapped_step_cb = [&](int step, int total_steps, float sigma, const std::vector<float>& latent) -> bool {
+                    if (cancel_flag && cancel_flag->load(std::memory_order_relaxed)) {
+                        return false;
+                    }
+                    return step_cb ? step_cb(step, total_steps, sigma, latent) : true;
+                };
+            }
+
+            auto sample = [&](MossDiT& dit, VramArena& arena) -> Status {
+                out.dit_load_ms = dit_timer.elapsed_ms();
+                CMOSS_RETURN_IF_ERROR(check_stage(PipelineStage::Sampling, "Flow Matching sampling"));
+                dit.set_graph_arena(&arena);
+                struct ResetGraphArena {
+                    MossDiT& dit;
+                    ~ResetGraphArena() { dit.set_graph_arena(nullptr); }
+                } reset_graph_arena{dit};
+                CMOSS_RETURN_IF_ERROR(sample_flow_matching(
+                    dit, conds, req.sampling, H_lat, W_lat, arena, latent_nchw, wrapped_step_cb));
+                out.dit_peak_vram = resident_bytes() + arena.peak_used_bytes();
+                out.dit_graph_replays = dit.graph_replays();
+                return Status::Ok();
             };
-        }
 
-        auto sample = [&](MossDiT& dit, VramArena& arena) -> Status {
-            out.dit_load_ms = dit_timer.elapsed_ms();
-            CMOSS_RETURN_IF_ERROR(check_stage(PipelineStage::Sampling, "Flow Matching sampling"));
-            dit.set_graph_arena(&arena);
-            struct ResetGraphArena {
-                MossDiT& dit;
-                ~ResetGraphArena() { dit.set_graph_arena(nullptr); }
-            } reset_graph_arena{dit};
-            CMOSS_RETURN_IF_ERROR(sample_flow_matching(
-                dit, conds, req.sampling, H_lat, W_lat, arena, latent_nchw, wrapped_step_cb));
-            out.dit_peak_vram = resident_bytes() + arena.peak_used_bytes();
-            out.dit_graph_replays = dit.graph_replays();
-            return Status::Ok();
+            return run_stage("DiT", [&](VramArena& arena) -> Status {
+                out.dit_gpu_cache_hit = resident_dit_ && cache_hit;
+                if (resident_dit_) {
+                    return sample(resident_dit_->model, arena);
+                }
+                MossDiT dit(dit_opts);
+                CMOSS_RETURN_IF_ERROR(dit.load(reader, arena, staging));
+                for (const auto& lspec : req.loras) {
+                    if (lspec.path.empty()) continue;
+                    auto lres = LoraWeights::load_from_safetensors(lspec.path, lspec.strength);
+                    if (!lres.ok()) return lres.status();
+                    CMOSS_RETURN_IF_ERROR(dit.apply_lora(lres.value(), arena, staging));
+                }
+                return sample(dit, arena);
+            });
         };
-
-        CMOSS_RETURN_IF_ERROR(run_stage("DiT", [&](VramArena& arena) -> Status {
-            out.dit_gpu_cache_hit = resident_dit_ && cache_hit;
-            if (resident_dit_) {
-                return sample(resident_dit_->model, arena);
-            }
-            MossDiT dit(dit_opts);
-            CMOSS_RETURN_IF_ERROR(dit.load(*dit_source.reader, arena, staging));
-            for (const auto& lspec : req.loras) {
-                if (lspec.path.empty()) continue;
-                auto lres = LoraWeights::load_from_safetensors(lspec.path, lspec.strength);
-                if (!lres.ok()) return lres.status();
-                CMOSS_RETURN_IF_ERROR(dit.apply_lora(lres.value(), arena, staging));
-            }
-            return sample(dit, arena);
-        }));
+        CMOSS_RETURN_IF_ERROR(is_gguf_path(req.dit_path)
+            ? run_dit(host_models_.open<GgufReader>(req.dit_path, req.host_model_policy))
+            : run_dit(host_models_.open(req.dit_path, req.host_model_policy)));
         out.dit_ms = dit_timer.elapsed_ms();
     }
 

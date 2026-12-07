@@ -136,6 +136,7 @@ public:
     const GgufTensorInfo* find_tensor(std::string_view name) const;
     const uint8_t* tensor_data(const GgufTensorInfo& info) const;
     std::unordered_map<GgmlType, size_t> type_counts() const;
+    bool cache_in_pageable_ram() { return mmap_.cache_in_pageable_ram(); }
 
 private:
     MmapFile mmap_;
