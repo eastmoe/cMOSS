@@ -237,7 +237,7 @@ try {
         $commands += "$gpuCompile $arch `"$src`" -o `"$objPath`""
     }
 
-    $serverLibs = "$libs icu.lib cabinet.lib shell32.lib ole32.lib ws2_32.lib"
+    $serverLibs = "$libs icu.lib cabinet.lib shell32.lib ole32.lib ws2_32.lib user32.lib gdi32.lib"
     $coreObjArgs = ($coreObjs | ForEach-Object { "`"$_`"" }) -join ' '
 
     $serverCpp = @(
@@ -247,7 +247,8 @@ try {
         'src/server/server_config.cpp',
         'src/server/gallery_store.cpp',
         'src/server/job_manager.cpp',
-        'src/server/http_server.cpp'
+        'src/server/http_server.cpp',
+        'src/server/tray_app.cpp'
     )
     $serverObjs = @()
     $webResObj = "$objDir/webui_resources.res"
@@ -263,7 +264,7 @@ try {
 
     $entryObj = "$objDir/cmoss.obj"
     $commands += "`"$hostCompiler`" $clBase /Fo`"$entryObj`" `"server/cmoss.cpp`""
-    $commands += "link.exe /nologo /OUT:`"$binDir/cmoss.exe`" $coreObjArgs $serverObjArgs `"$entryObj`" $serverLibs"
+    $commands += "link.exe /nologo /SUBSYSTEM:WINDOWS /ENTRY:mainCRTStartup /MANIFEST:NO /OUT:`"$binDir/cmoss.exe`" $coreObjArgs $serverObjArgs `"$entryObj`" $serverLibs"
 
     $batchLines = @('@echo off') + @($commands | ForEach-Object { "$_ || exit /b 1" })
     $batchFile = Join-Path $root "$buildDir/run_build.cmd"

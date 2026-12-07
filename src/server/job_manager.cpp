@@ -90,6 +90,8 @@ public:
         if (completed_steps >= total_steps_) {
             std::fputc('\n', stderr);
             std::fflush(stderr);
+            cmoss::Logger::instance().finish_progress(last_line_);
+            last_line_.clear();
             finished_ = true;
             active_ = false;
         }
@@ -99,6 +101,8 @@ public:
         if (active_ && !finished_) {
             std::fputc('\n', stderr);
             std::fflush(stderr);
+            cmoss::Logger::instance().finish_progress(last_line_);
+            last_line_.clear();
             finished_ = true;
             active_ = false;
         }
@@ -197,6 +201,8 @@ private:
 
         std::fprintf(stderr, "\r%s", line.c_str());
         std::fflush(stderr);
+        last_line_ = line;
+        cmoss::Logger::instance().update_progress(line);
     }
 
     std::chrono::steady_clock::time_point start_time_{};
@@ -204,6 +210,7 @@ private:
     bool active_ = false;
     bool finished_ = false;
     size_t last_display_cols_ = 0;
+    std::string last_line_;
 };
 
 } // namespace

@@ -10,21 +10,23 @@
 #include "cmoss/server/job_manager.hpp"
 #include "cmoss/server/model_registry.hpp"
 #include "cmoss/server/server_config.hpp"
+#include "cmoss/server/tray_app.hpp"
 
 #include <windows.h>
 #include <shellapi.h>
 #include <conio.h>
 
 #include <atomic>
+#include <cstdio>
 #include <filesystem>
 #include <iostream>
+#include <sstream>
 #include <string>
 #include <vector>
 
 namespace {
 
-cmoss::server::HttpServer* g_server = nullptr;
-cmoss::server::JobManager* g_jobs = nullptr;
+cmoss::server::TrayApp* g_tray = nullptr;
 std::atomic<bool> g_stop_requested{false};
 std::atomic<bool> g_restart_requested{false};
 
@@ -34,6 +36,15 @@ std::string wide_to_utf8(const wchar_t* wstr) {
     if (needed <= 1) return {};
     std::string out(static_cast<size_t>(needed - 1), '\0');
     WideCharToMultiByte(CP_UTF8, 0, wstr, -1, out.data(), needed, nullptr, nullptr);
+    return out;
+}
+
+std::wstring utf8_to_wide(const std::string& s) {
+    if (s.empty()) return {};
+    const int needed = MultiByteToWideChar(CP_UTF8, 0, s.c_str(), -1, nullptr, 0);
+    if (needed <= 1) return {};
+    std::wstring out(static_cast<size_t>(needed - 1), L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, s.c_str(), -1, out.data(), needed);
     return out;
 }
 
@@ -51,31 +62,66 @@ std::vector<std::string> get_utf8_args() {
     return args;
 }
 
+void show_message_box(const std::string& title, const std::string& msg, UINT icon_flags) {
+    const std::wstring wtitle = utf8_to_wide(title);
+    const std::wstring wmsg = utf8_to_wide(msg);
+    MessageBoxW(nullptr, wmsg.c_str(), wtitle.c_str(), MB_OK | icon_flags);
+}
+
+bool has_valid_std_handle(DWORD std_id) {
+    HANDLE h = GetStdHandle(std_id);
+    return h != nullptr && h != INVALID_HANDLE_VALUE && GetFileType(h) != FILE_TYPE_UNKNOWN;
+}
+
+void attach_or_alloc_console(bool alloc_if_missing) {
+    if (GetConsoleWindow() == nullptr) {
+        if (!AttachConsole(ATTACH_PARENT_PROCESS)) {
+            if (!alloc_if_missing || !AllocConsole()) {
+                return;
+            }
+        }
+    }
+    FILE* dummy = nullptr;
+    if (!has_valid_std_handle(STD_OUTPUT_HANDLE)) {
+        freopen_s(&dummy, "CONOUT$", "w", stdout);
+    }
+    if (!has_valid_std_handle(STD_ERROR_HANDLE)) {
+        freopen_s(&dummy, "CONOUT$", "w", stderr);
+    }
+    if (!has_valid_std_handle(STD_INPUT_HANDLE)) {
+        freopen_s(&dummy, "CONIN$", "r", stdin);
+    }
+    SetConsoleOutputCP(CP_UTF8);
+    SetConsoleCP(CP_UTF8);
+}
+
 BOOL WINAPI console_ctrl_handler(DWORD ctrl_type) {
     if (ctrl_type == CTRL_C_EVENT || ctrl_type == CTRL_BREAK_EVENT || ctrl_type == CTRL_CLOSE_EVENT) {
         g_stop_requested.store(true);
-        if (g_jobs) g_jobs->shutdown();
-        if (g_server) g_server->stop();
+        if (g_tray) g_tray->request_exit();
         return TRUE;
     }
     return FALSE;
 }
 
-void print_usage() {
-    std::cout << "cMOSS Liquid Glass Server v" << cmoss::kVersion << "\n"
-              << "Usage: cmoss [options]\n"
-              << "  --config <path>      INI config path (default: ./config.ini)\n"
-              << "  --host <addr>        Override bind address\n"
-              << "  --port <port>        Override listen port\n"
-              << "  --dit-dir <dir>      Override diffusion models directory\n"
-              << "  --te-path <path>     Override default text encoder path/directory\n"
-              << "  --vae-path <path>    Override default VAE path/directory\n"
-              << "  --lora-dir <dir>     Override LoRA directory\n"
-              << "  --output-dir <dir>   Override output PNG directory\n"
-              << "  --web-dir <dir>      Optional disk web/ override for development\n"
-              << "  --open               Open WebUI in default browser on startup (overrides config)\n"
-              << "  --no-open            Do not open WebUI in default browser on startup\n"
-              << "  --help               Show this help\n";
+std::string build_usage_text() {
+    std::ostringstream oss;
+    oss << "cMOSS Liquid Glass Server v" << cmoss::kVersion << "\n"
+        << "Usage: cmoss [options]\n"
+        << "  --config <path>      INI config path (default: ./config.ini)\n"
+        << "  --host <addr>        Override bind address\n"
+        << "  --port <port>        Override listen port\n"
+        << "  --dit-dir <dir>      Override diffusion models directory\n"
+        << "  --te-path <path>     Override default text encoder path/directory\n"
+        << "  --vae-path <path>    Override default VAE path/directory\n"
+        << "  --lora-dir <dir>     Override LoRA directory\n"
+        << "  --output-dir <dir>   Override output PNG directory\n"
+        << "  --web-dir <dir>      Optional disk web/ override for development\n"
+        << "  --open               Open WebUI in default browser on startup (overrides config)\n"
+        << "  --no-open            Do not open WebUI in default browser on startup\n"
+        << "  --console            Attach/allocate a console window alongside the tray icon\n"
+        << "  --help               Show this help\n";
+    return oss.str();
 }
 
 std::string get_cwd_utf8() {
@@ -100,21 +146,59 @@ void wait_for_any_key() {
     }
 }
 
+struct MutexGuard {
+    HANDLE handle = nullptr;
+    ~MutexGuard() { close(); }
+    void close() {
+        if (handle) {
+            CloseHandle(handle);
+            handle = nullptr;
+        }
+    }
+};
+
 } // namespace
 
 int main() {
-    SetConsoleOutputCP(CP_UTF8);
-    SetConsoleCP(CP_UTF8);
     const std::vector<std::string> args = get_utf8_args();
+
+    bool use_console = false;
+    bool show_help = false;
+    bool explicit_no_open = false;
+    for (size_t i = 1; i < args.size(); ++i) {
+        if (args[i] == "--console") {
+            use_console = true;
+        } else if (args[i] == "--help" || args[i] == "-h") {
+            show_help = true;
+        } else if (args[i] == "--no-open") {
+            explicit_no_open = true;
+        }
+    }
+
+    if (use_console) {
+        attach_or_alloc_console(true);
+    }
+
+    if (show_help) {
+        const std::string usage = build_usage_text();
+        if (use_console || has_valid_std_handle(STD_OUTPUT_HANDLE) || AttachConsole(ATTACH_PARENT_PROCESS)) {
+            if (!has_valid_std_handle(STD_OUTPUT_HANDLE)) {
+                FILE* dummy = nullptr;
+                freopen_s(&dummy, "CONOUT$", "w", stdout);
+            }
+            SetConsoleOutputCP(CP_UTF8);
+            std::cout << usage << std::flush;
+        } else {
+            show_message_box("cMOSS 帮助", usage, MB_ICONINFORMATION);
+        }
+        return 0;
+    }
 
     const std::string cwd = get_cwd_utf8();
     std::string config_path = cwd.empty() ? "config.ini" : (cwd + "\\config.ini");
 
     for (size_t i = 1; i < args.size(); ++i) {
-        if (args[i] == "--help" || args[i] == "-h") {
-            print_usage();
-            return 0;
-        } else if (args[i] == "--config" && i + 1 < args.size()) {
+        if (args[i] == "--config" && i + 1 < args.size()) {
             config_path = args[++i];
         }
     }
@@ -131,16 +215,24 @@ int main() {
     bool ini_created = false;
     auto cfg_res = cmoss::server::load_or_create_server_ini(config_path, ini_created, base_dir_for_relative);
     if (!cfg_res.ok()) {
-        std::cerr << "Failed to load/create INI config (" << config_path << "): "
-                  << cfg_res.status().to_string() << "\n";
+        const std::string err = "加载或创建配置文件失败 (" + config_path + "):\n" + cfg_res.status().to_string();
+        std::cerr << err << "\n";
+        if (!use_console) {
+            show_message_box("cMOSS 启动失败", err, MB_ICONERROR);
+        }
         return 1;
     }
 
     if (ini_created) {
-        std::cout << "已创建配置文件模板: " << cfg_res.value().config_path << "\n"
-                  << "请根据实际情况修改配置文件后，重新运行 cmoss.exe。\n"
-                  << "按任意键退出..." << std::flush;
-        wait_for_any_key();
+        const std::string msg =
+            "已创建配置文件模板:\n" + cfg_res.value().config_path + "\n\n"
+            "请根据实际情况修改配置文件后，重新运行 cmoss.exe。";
+        if (use_console) {
+            std::cout << msg << "\n按任意键退出..." << std::flush;
+            wait_for_any_key();
+        } else {
+            show_message_box("cMOSS 首次运行提示", msg, MB_ICONINFORMATION);
+        }
         return 0;
     }
 
@@ -161,12 +253,16 @@ int main() {
                 size_t parsed = 0;
                 const int p = std::stoi(port_str, &parsed);
                 if (parsed != port_str.size() || p < 1 || p > 65535) {
-                    std::cerr << "Invalid --port value (must be 1-65535): " << port_str << "\n";
+                    const std::string err = "无效的 --port 参数（必须为 1-65535）: " + port_str;
+                    std::cerr << err << "\n";
+                    if (!use_console) show_message_box("cMOSS 参数错误", err, MB_ICONERROR);
                     return 1;
                 }
                 port = p;
             } catch (...) {
-                std::cerr << "Invalid --port value: " << port_str << "\n";
+                const std::string err = "无效的 --port 参数: " + port_str;
+                std::cerr << err << "\n";
+                if (!use_console) show_message_box("cMOSS 参数错误", err, MB_ICONERROR);
                 return 1;
             }
         } else if (args[i] == "--dit-dir" && i + 1 < args.size()) {
@@ -206,17 +302,65 @@ int main() {
         }
     }
 
+    const std::string listen_url = cmoss::server::format_http_url(host, port);
+    const std::string browser_url = cmoss::server::build_browser_url(host, port);
+
+    MutexGuard instance_mutex;
+    {
+        const std::wstring mutex_name = L"Local\\cMOSS_Server_Port_" + std::to_wstring(port);
+        instance_mutex.handle = CreateMutexW(nullptr, FALSE, mutex_name.c_str());
+        if (instance_mutex.handle && GetLastError() == ERROR_ALREADY_EXISTS) {
+            if (!explicit_no_open) {
+                std::string err;
+                cmoss::server::open_in_default_browser(browser_url, &err);
+            }
+            return 0;
+        }
+    }
+
     cmoss::server::ModelRegistry registry(paths);
     const cmoss::Status model_check = cmoss::server::validate_required_models(paths, registry);
     if (!model_check.ok()) {
-        std::cerr << model_check.message() << "\n"
-                  << "请检查配置文件: " << srv_cfg.config_path << "\n";
+        const std::string err = model_check.message() + "\n\n请检查配置文件: " + srv_cfg.config_path;
+        std::cerr << err << "\n";
+        if (!use_console) {
+            show_message_box("cMOSS 启动失败", err, MB_ICONERROR);
+        }
         return 1;
     }
 
+    cmoss::server::TrayAppConfig tray_cfg;
+    tray_cfg.version = cmoss::kVersion;
+    tray_cfg.browser_url = browser_url;
+    tray_cfg.listen_url = listen_url;
+    tray_cfg.on_open_webui = [browser_url]() {
+        std::string err;
+        if (!cmoss::server::open_in_default_browser(browser_url, &err)) {
+            CMOSS_LOG_WARN("Failed to open WebUI in browser (", browser_url, "): ", err);
+        }
+    };
+    tray_cfg.on_exit = []() {
+        g_stop_requested.store(true);
+    };
+
+    cmoss::server::TrayApp tray(std::move(tray_cfg));
+    g_tray = &tray;
+
+    cmoss::Logger::instance().set_sink([&tray](std::string_view line) {
+        tray.append_log(line);
+    });
+    cmoss::Logger::instance().set_progress_sink([&tray](std::string_view line) {
+        tray.set_progress(line);
+    });
+
+    auto clear_logger_sinks = []() {
+        cmoss::Logger::instance().set_sink(nullptr);
+        cmoss::Logger::instance().set_progress_sink(nullptr);
+    };
+
     auto disp_res = cmoss::SMDispatcher::create(0);
     if (!disp_res.ok()) {
-        std::cerr << "Warning: GPU dispatcher init failed: " << disp_res.status().to_string() << "\n";
+        CMOSS_LOG_WARN("GPU dispatcher init failed: ", disp_res.status().to_string());
     }
 
     cmoss::server::GalleryStore gallery(paths.output_dir);
@@ -231,57 +375,76 @@ int main() {
     sys_ctrl.on_restart = [&]() {
         g_restart_requested.store(true);
         g_stop_requested.store(true);
-        jobs.shutdown();
-        if (g_server) g_server->stop();
+        if (g_tray) g_tray->request_exit();
     };
     sys_ctrl.on_shutdown = [&]() {
         g_stop_requested.store(true);
-        jobs.shutdown();
-        if (g_server) g_server->stop();
+        if (g_tray) g_tray->request_exit();
     };
 
     cmoss::server::HttpServer server(registry, gallery, jobs, assets, sys_ctrl);
-
-    g_server = &server;
-    g_jobs = &jobs;
     SetConsoleCtrlHandler(console_ctrl_handler, TRUE);
 
-    const std::string listen_url = cmoss::server::format_http_url(host, port);
-    const std::string browser_url = cmoss::server::build_browser_url(host, port);
-    std::cout << "====================================================\n"
-              << "  cMOSS Liquid Glass Server v" << cmoss::kVersion << "\n"
-              << "  URL:         " << listen_url << "\n";
-    if (browser_url != listen_url) {
-        std::cout << "  Browser URL: " << browser_url << "\n";
-    }
-    std::cout << "  Config INI:  " << srv_cfg.config_path << "\n"
-              << "  Web Assets:  " << (assets.has_disk_override() ? ("Disk: " + assets.disk_override_dir()) : "Embedded RT_RCDATA") << "\n"
-              << "  DiT Models:  " << registry.dit_count() << " (" << paths.dit_dir << ")\n"
-              << "  TE Models:   " << registry.te_count() << " (" << paths.te_dir << ")\n"
-              << "  VAE Models:  " << registry.vae_count() << " (" << paths.vae_dir << ")\n"
-              << "  LoRA Models: " << registry.lora_count() << " (" << paths.lora_dir << ")\n"
-              << "  Outputs Dir: " << paths.output_dir << "\n"
-              << "====================================================\n"
-              << "Press Ctrl+C to stop.\n" << std::flush;
-
-    std::function<void()> on_ready;
-    if (auto_open) {
-        on_ready = [browser_url]() {
-            std::cout << "Opening WebUI in default browser: " << browser_url << "\n" << std::flush;
-            std::string err;
-            if (!cmoss::server::open_in_default_browser(browser_url, &err)) {
-                std::cerr << "Warning: failed to open browser (" << browser_url << "): " << err << "\n" << std::flush;
-            }
-        };
+    {
+        std::ostringstream banner;
+        banner << "====================================================\n"
+               << "  cMOSS Liquid Glass Server v" << cmoss::kVersion << "\n"
+               << "  URL:         " << listen_url << "\n";
+        if (browser_url != listen_url) {
+            banner << "  Browser URL: " << browser_url << "\n";
+        }
+        banner << "  Config INI:  " << srv_cfg.config_path << "\n"
+               << "  Web Assets:  " << (assets.has_disk_override() ? ("Disk: " + assets.disk_override_dir()) : "Embedded RT_RCDATA") << "\n"
+               << "  DiT Models:  " << registry.dit_count() << " (" << paths.dit_dir << ")\n"
+               << "  TE Models:   " << registry.te_count() << " (" << paths.te_dir << ")\n"
+               << "  VAE Models:  " << registry.vae_count() << " (" << paths.vae_dir << ")\n"
+               << "  LoRA Models: " << registry.lora_count() << " (" << paths.lora_dir << ")\n"
+               << "  Outputs Dir: " << paths.output_dir << "\n"
+               << "====================================================";
+        cmoss::Logger::instance().log_raw(banner.str());
     }
 
-    if (!server.listen_blocking(host, port, std::move(on_ready)) && !g_stop_requested.load()) {
-        std::cerr << "Failed to bind HTTP server on " << listen_url << "\n";
+    if (server.bind_and_listen_async(host, port) <= 0) {
+        const std::string err = "无法绑定 HTTP 服务端口: " + listen_url + "\n请检查端口是否被占用。";
+        CMOSS_LOG_ERROR(err);
+        clear_logger_sinks();
+        g_tray = nullptr;
         jobs.shutdown();
+        if (!use_console) {
+            show_message_box("cMOSS 启动失败", err, MB_ICONERROR);
+        }
         return 1;
     }
 
+    if (!tray.start()) {
+        const std::string err = "初始化系统托盘图标失败。";
+        CMOSS_LOG_ERROR(err);
+        clear_logger_sinks();
+        g_tray = nullptr;
+        server.stop();
+        jobs.shutdown();
+        if (!use_console) {
+            show_message_box("cMOSS 启动失败", err, MB_ICONERROR);
+        }
+        return 1;
+    }
+
+    if (auto_open) {
+        CMOSS_LOG_INFO("Opening WebUI in default browser: ", browser_url);
+        std::string err;
+        if (!cmoss::server::open_in_default_browser(browser_url, &err)) {
+            CMOSS_LOG_WARN("Failed to open browser (", browser_url, "): ", err);
+        }
+    }
+
+    (void)tray.run();
+
+    tray.shutdown();
+    g_tray = nullptr;
+    server.stop();
     jobs.shutdown();
+    clear_logger_sinks();
+    instance_mutex.close();
 
     if (g_restart_requested.load()) {
         wchar_t exe_path[MAX_PATH]{};

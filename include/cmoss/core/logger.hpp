@@ -1,5 +1,6 @@
 #pragma once
 
+#include <functional>
 #include <mutex>
 #include <sstream>
 #include <string>
@@ -17,17 +18,28 @@ enum class LogLevel {
 
 class Logger {
 public:
+    using LogSink = std::function<void(std::string_view)>;
+    using ProgressSink = std::function<void(std::string_view)>;
+
     static Logger& instance();
 
     void set_level(LogLevel level);
     LogLevel level() const;
 
+    void set_sink(LogSink sink);
+    void set_progress_sink(ProgressSink sink);
+
     void log(LogLevel level, const char* file, int line, std::string_view msg);
+    void log_raw(std::string_view text);
+    void update_progress(std::string_view line);
+    void finish_progress(std::string_view final_line);
 
 private:
     Logger() = default;
     mutable std::mutex mutex_;
     LogLevel level_ = LogLevel::Info;
+    LogSink sink_;
+    ProgressSink progress_sink_;
 };
 
 namespace detail {

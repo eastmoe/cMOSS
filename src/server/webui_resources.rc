@@ -1,5 +1,8 @@
 #include "cmoss/server/resource_ids.hpp"
 
+IDI_APP_ICON               ICON   "installer/assets/cmoss.ico"
+1                          24     "src/server/cmoss.manifest"
+
 IDR_WEB_INDEX_HTML         RCDATA "web/index.html"
 IDR_WEB_LIQUID_GLASS_CSS   RCDATA "web/css/liquid_glass.css"
 IDR_WEB_APP_JS             RCDATA "web/js/app.js"

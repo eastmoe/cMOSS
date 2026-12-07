@@ -1,5 +1,7 @@
 #pragma once
 
+#define IDI_APP_ICON              1
+
 #define IDR_WEB_INDEX_HTML        101
 #define IDR_WEB_LIQUID_GLASS_CSS  102
 #define IDR_WEB_APP_JS            103
