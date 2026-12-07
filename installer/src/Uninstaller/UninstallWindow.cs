@@ -150,7 +150,7 @@ namespace cMOSS.Installer.Uninstaller
 
             string sub = string.Format("安装目录: {0}  (v{1} {2})",
                 string.IsNullOrEmpty(_scan.InstallDir) ? "未检测到" : _scan.InstallDir,
-                string.IsNullOrEmpty(_scan.Version) ? "0.0.7" : _scan.Version,
+                string.IsNullOrEmpty(_scan.Version) ? "0.0.8" : _scan.Version,
                 _scan.Backend ?? "");
             TextBlock subTb = FluentTheme.CreateText(sub, 12.5, false, "TextSecondaryBrush");
             subTb.Margin = new Thickness(0, 0, 0, 14);

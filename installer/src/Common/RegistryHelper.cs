@@ -80,7 +80,7 @@ namespace cMOSS.Installer.Common
                 if (ukey != null)
                 {
                     ukey.SetValue("DisplayName", "cMOSS (MOSS-Image 本地推理)", RegistryValueKind.String);
-                    ukey.SetValue("DisplayVersion", manifest.Version ?? "0.0.7", RegistryValueKind.String);
+                    ukey.SetValue("DisplayVersion", manifest.Version ?? "0.0.8", RegistryValueKind.String);
                     ukey.SetValue("Publisher", "eastmoe / cMOSS", RegistryValueKind.String);
                     ukey.SetValue("DisplayIcon", iconPath, RegistryValueKind.String);
                     ukey.SetValue("InstallLocation", manifest.InstallDir, RegistryValueKind.String);
@@ -98,7 +98,7 @@ namespace cMOSS.Installer.Common
                 if (akey != null)
                 {
                     akey.SetValue("InstallDir", manifest.InstallDir, RegistryValueKind.String);
-                    akey.SetValue("Version", manifest.Version ?? "0.0.7", RegistryValueKind.String);
+                    akey.SetValue("Version", manifest.Version ?? "0.0.8", RegistryValueKind.String);
                     akey.SetValue("Backend", manifest.Backend ?? "CUDA", RegistryValueKind.String);
                     akey.SetValue("ModelsDir", manifest.ModelsDir ?? Path.Combine(manifest.InstallDir, "models"), RegistryValueKind.String);
                     akey.SetValue("OutputDir", manifest.OutputDir ?? Path.Combine(manifest.InstallDir, "outputs"), RegistryValueKind.String);
