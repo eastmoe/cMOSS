@@ -326,7 +326,7 @@ function updateHardwareUI(hw, job, srv) {
   setText('mon-job-status', job?.busy ? `${job.stage || '运行中'} (${job.step || 0}/${job.total_steps || 0})` : '空闲');
 
   if (srv) {
-    setText('sys-version', `cMOSS ${srv.version || '0.0.4'}`);
+    setText('sys-version', `cMOSS ${srv.version || '0.0.5'}`);
     setText('sys-endpoint', `${srv.host || '127.0.0.1'}:${srv.port || '--'}`);
     setText('sys-config-path', srv.config_path || '--');
     if (srv.paths) {
