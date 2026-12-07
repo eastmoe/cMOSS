@@ -8,12 +8,12 @@ cMOSS 是一个专为 MOSS-Image 打造的本地文生图推理程序，内置�
 - **推理高效**：使用 C++ 和原生 GPU 内核，支持 NVIDIA CUDA 与 AMD ROCm。
 - **操作直观**：内置 WebUI，日常生成与调参比 ComfyUI 的节点连线更直观顺手。
 
-## 运行需要的文件
+## 使用方法
 
-运行 cMOSS 需要准备以下四类文件：
-
-1. **主程序（`cmoss.exe`）**：直接前往本仓库的 [Releases](https://github.com/eastmoe/cMOSS/releases) 页面下载对应平台的压缩包（如 `cmoss-0.0.3-win-cu129.zip` 或 `cmoss-0.0.3-win-rocm102.zip`）。GPU 算子编入主程序，压缩包随附对应的运行时 DLL。安装兼容的显卡驱动后，解压即可运行。
-2. **文本编码器、扩散模型、VAE**：这三类模型文件可直接前往 ModelScope 下载：<https://modelscope.cn/comfy-org/moss-image>
+1. **下载主程序（`cmoss.exe`）**：直接前往本仓库的 [Releases](https://github.com/eastmoe/cMOSS/releases) 页面下载对应平台的压缩包（如 `cmoss-0.0.3-win-cu129.zip` 或 `cmoss-0.0.3-win-rocm102.zip`）。GPU 算子编入主程序，压缩包随附对应的运行时 DLL。安装兼容的显卡驱动后，解压即可使用。
+2. **下载模型文件**：文本编码器、扩散模型、VAE 这三类模型文件可直接前往 ModelScope 下载：<https://modelscope.cn/comfy-org/moss-image> ，也可以直接复用已经存在的comfyui的模型文件。
+3. **首次运行生成配置**：运行 `cmoss.exe`，程序首次运行时会自动生成 `config.ini`。
+4. **修改路径并开启服务**：打开 `config.ini`，修改里面的模型路径，再次运行 `cmoss.exe` 即可自动开启服务。
 
 ## 当前局限
 
@@ -35,3 +35,9 @@ cMOSS 是一个专为 MOSS-Image 打造的本地文生图推理程序，内置�
 ![服务端图库](docs/screenshots/webui-gallery.png)
 
 ![图像详情与参数](docs/screenshots/webui-detail.png)
+
+## 常见报错
+
+- **缺少显卡运行时 / 驱动不兼容**：NVIDIA 显卡请将驱动更新至 **580 及以上版本**；AMD 显卡请确保已安装兼容的最新版驱动。同时请确认压缩包内随附的运行时 DLL 文件已完整解压并与 `cmoss.exe` 位于同一目录。
+- **找不到模型**：请打开 `config.ini`，检查里面的模型路径（文本编码器、扩散模型、VAE）是否填写正确、对应文件是否真实存在。
+- **模型加载错误**：请检查是否使用了不兼容的模型格式（目前仅支持 INT8 量化模型），以及各模型文件是否与 `config.ini` 中的配置项一一对应、下载是否完整。
