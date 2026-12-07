@@ -9,7 +9,9 @@ param(
     [switch]$SkipBuild,
     [switch]$SkipGitTag,
     [switch]$Draft,
-    [ValidateSet('All', 'Zip', 'Exe')][string]$AssetTypes = 'All'
+    [switch]$SkipInstaller,
+    [ValidateSet('Auto', 'Embedded', 'OnlineOnly')][string]$InstallerBundleMode = 'Auto',
+    [ValidateSet('All', 'Zip', 'Exe', 'Installer')][string]$AssetTypes = 'All'
 )
 
 $ErrorActionPreference = 'Stop'
@@ -78,19 +80,37 @@ try {
         $Notes = Get-Content -LiteralPath $NotesFile -Raw -Encoding UTF8
     }
 
+    $uniqueBackends = @($Backends | Select-Object -Unique)
+
     if (-not $SkipBuild) {
         $buildScript = Join-Path $PSScriptRoot 'build.ps1'
-        foreach ($backend in ($Backends | Select-Object -Unique)) {
+        foreach ($backend in $uniqueBackends) {
             $buildArgs = @{
                 Backend       = $backend
                 Configuration = 'Release'
                 Version       = $Version
                 DistDir       = $DistDir
+                SkipInstaller = $true
             }
             if ($Clean) { $buildArgs.Clean = $true }
             & $buildScript @buildArgs
             if ($LASTEXITCODE -ne 0) {
                 throw "Build failed for backend $backend"
+            }
+        }
+        if (-not $SkipInstaller) {
+            $installerScript = Join-Path $root 'installer\build_installer.ps1'
+            if (-not (Test-Path -LiteralPath $installerScript -PathType Leaf)) {
+                throw "Installer build script not found: $installerScript"
+            }
+            $effectiveBundleMode = if ($InstallerBundleMode -eq 'Auto' -and ($uniqueBackends -contains 'CUDA') -and ($uniqueBackends -contains 'ROCm')) {
+                'Embedded'
+            } else {
+                $InstallerBundleMode
+            }
+            & $installerScript -Version $Version -DistDir $DistDir -OutputDir $DistDir -BundleMode $effectiveBundleMode
+            if ($LASTEXITCODE -ne 0) {
+                throw "Installer build failed with exit code $LASTEXITCODE"
             }
         }
     }
@@ -99,7 +119,7 @@ try {
     if (-not (Test-Path -LiteralPath $distFull -PathType Container)) {
         throw "DistDir not found: $distFull"
     }
-    $minAssetsPerType = ($Backends | Select-Object -Unique).Count
+    $minAssetsPerType = $uniqueBackends.Count
     $assets = @()
     if ($AssetTypes -in @('All', 'Zip')) {
         $zips = @(Get-ChildItem -LiteralPath $distFull -Filter "cmoss-$Version-*.zip" -File | Where-Object { $_.Length -gt 0 } | Sort-Object Name)
@@ -114,6 +134,14 @@ try {
             throw "Expected at least $minAssetsPerType standalone exe(s) matching cmoss-$Version-*.exe in $distFull, found $($exes.Count)."
         }
         $assets += $exes
+    }
+    if (-not $SkipInstaller -and $AssetTypes -in @('All', 'Installer')) {
+        $installerName = "cMOSS-Setup-$Version.exe"
+        $installerPath = Join-Path $distFull $installerName
+        if (-not (Test-Path -LiteralPath $installerPath -PathType Leaf) -or (Get-Item -LiteralPath $installerPath).Length -le 0) {
+            throw "Expected installer executable $installerName in $distFull, but it was not found or is empty."
+        }
+        $assets += Get-Item -LiteralPath $installerPath
     }
 
     $remoteUrl = (& git remote get-url origin 2>&1 | Out-String).Trim()

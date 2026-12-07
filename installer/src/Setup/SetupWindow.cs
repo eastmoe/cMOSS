@@ -1,0 +1,430 @@
+using System;
+using System.Collections.Generic;
+using System.Windows;
+using System.Windows.Controls;
+using System.Windows.Interop;
+using System.Windows.Media.Animation;
+using cMOSS.Installer.Common;
+using cMOSS.Installer.Setup.Pages;
+
+namespace cMOSS.Installer.Setup
+{
+    internal sealed class SetupWindow : Window, IWizardHost
+    {
+        private readonly SetupState _state;
+        private readonly List<IWizardPage> _allPages;
+        private readonly List<IWizardPage> _activePages = new List<IWizardPage>();
+        private readonly StackPanel _sidebar;
+        private readonly List<Border> _navItems = new List<Border>();
+        private readonly List<Border> _navIndicators = new List<Border>();
+        private readonly List<TextBlock> _navNumbers = new List<TextBlock>();
+
+        private readonly TextBlock _pageTitleText;
+        private readonly TextBlock _pageSubtitleText;
+        private readonly ScrollViewer _contentScroll;
+        private readonly ContentControl _pageHost;
+        private readonly Button _cancelBtn;
+        private readonly Button _backBtn;
+        private readonly Button _nextBtn;
+        private readonly Button _themeBtn;
+
+        private int _currentIndex = 0;
+
+        public IntPtr WindowHandle
+        {
+            get { return new WindowInteropHelper(this).Handle; }
+        }
+
+        public SetupWindow(SetupState state)
+        {
+            _state = state;
+            Title = string.Format("cMOSS 安装向导 v{0}", _state.Version);
+            Width = 900;
+            Height = 640;
+            MinWidth = 800;
+            MinHeight = 580;
+            WindowStartupLocation = WindowStartupLocation.CenterScreen;
+            FontFamily = new System.Windows.Media.FontFamily("Microsoft YaHei UI, Segoe UI");
+
+            FluentTheme.ConfigureNativeWin11Window(this);
+            FluentTheme.ApplyPalette(Resources, _state.IsDarkTheme);
+            FluentTheme.EnsureStyles(Resources);
+
+            _allPages = new List<IWizardPage>
+            {
+                new WelcomePage(),
+                new LicensePage(),
+                new EnvCheckPage(),
+                new InstallDirPage(),
+                new ComponentPage(),
+                new InstallingPage(),
+                new ModelModePage(),
+                new ModelDetailPage(),
+                new NetworkConfigPage(),
+                new ShortcutPage(),
+                new FinishPage()
+            };
+
+            // Body: Number-only left rail + Content Layer
+            Grid body = new Grid();
+            body.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(64) });
+            body.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+
+            // Left number-only rail
+            Grid railGrid = new Grid { Margin = new Thickness(8, 12, 8, 12) };
+            railGrid.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
+            railGrid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+
+            _sidebar = new StackPanel();
+            railGrid.Children.Add(_sidebar);
+
+            _themeBtn = new Button
+            {
+                Content = _state.IsDarkTheme ? "\u2600" : "\u263E",
+                ToolTip = "切换浅色/深色主题",
+                Width = 36,
+                Height = 32,
+                Padding = new Thickness(0),
+                HorizontalAlignment = HorizontalAlignment.Center
+            };
+            _themeBtn.SetResourceReference(FrameworkElement.StyleProperty, "SubtleButtonStyle");
+            _themeBtn.Click += (s, e) => ToggleTheme();
+            Grid.SetRow(_themeBtn, 1);
+            railGrid.Children.Add(_themeBtn);
+
+            body.Children.Add(railGrid);
+
+            // Right elevated content card
+            Border contentLayer = new Border
+            {
+                CornerRadius = new CornerRadius(10, 0, 0, 0),
+                BorderThickness = new Thickness(1, 1, 0, 0),
+                Padding = new Thickness(28, 22, 28, 18)
+            };
+            contentLayer.SetResourceReference(Border.BackgroundProperty, "LayerSurfaceBrush");
+            contentLayer.SetResourceReference(Border.BorderBrushProperty, "CardBorderBrush");
+            Grid.SetColumn(contentLayer, 1);
+
+            Grid rightGrid = new Grid();
+            rightGrid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+            rightGrid.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
+            rightGrid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+
+            StackPanel header = new StackPanel { Margin = new Thickness(0, 0, 0, 14) };
+            _pageTitleText = FluentTheme.CreateText("", 21, true);
+            _pageTitleText.Margin = new Thickness(0, 0, 0, 3);
+            header.Children.Add(_pageTitleText);
+            _pageSubtitleText = FluentTheme.CreateText("", 12.5, false, "TextSecondaryBrush");
+            header.Children.Add(_pageSubtitleText);
+            rightGrid.Children.Add(header);
+
+            _pageHost = new ContentControl { Focusable = false };
+            _contentScroll = new ScrollViewer
+            {
+                VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
+                HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled,
+                Padding = new Thickness(0, 0, 6, 0),
+                Content = _pageHost
+            };
+            Grid.SetRow(_contentScroll, 1);
+            rightGrid.Children.Add(_contentScroll);
+
+            // Footer
+            Border footerBorder = new Border
+            {
+                BorderThickness = new Thickness(0, 1, 0, 0),
+                Padding = new Thickness(0, 14, 0, 0),
+                Margin = new Thickness(0, 10, 0, 0)
+            };
+            footerBorder.SetResourceReference(Border.BorderBrushProperty, "DividerBrush");
+            Grid.SetRow(footerBorder, 2);
+
+            Grid footerGrid = new Grid();
+            footerGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+            footerGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            footerGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+            footerGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+            _cancelBtn = new Button { Content = "取消", MinWidth = 82 };
+            _cancelBtn.SetResourceReference(FrameworkElement.StyleProperty, "SubtleButtonStyle");
+            _cancelBtn.Click += (s, e) => Close();
+            footerGrid.Children.Add(_cancelBtn);
+
+            _backBtn = new Button { Content = "上一步", MinWidth = 92, Margin = new Thickness(0, 0, 8, 0) };
+            _backBtn.SetResourceReference(FrameworkElement.StyleProperty, "StandardButtonStyle");
+            _backBtn.Click += (s, e) => GoBack();
+            Grid.SetColumn(_backBtn, 2);
+            footerGrid.Children.Add(_backBtn);
+
+            _nextBtn = new Button { Content = "下一步", MinWidth = 104 };
+            _nextBtn.SetResourceReference(FrameworkElement.StyleProperty, "AccentButtonStyle");
+            _nextBtn.Click += (s, e) => GoNext();
+            Grid.SetColumn(_nextBtn, 3);
+            footerGrid.Children.Add(_nextBtn);
+
+            footerBorder.Child = footerGrid;
+            rightGrid.Children.Add(footerBorder);
+            contentLayer.Child = rightGrid;
+            body.Children.Add(contentLayer);
+
+            Content = body;
+
+            SourceInitialized += (s, e) => FluentTheme.ApplyWin11Backdrop(this, _state.IsDarkTheme);
+            Closing += OnWindowClosing;
+
+            RebuildActiveWorkflow();
+            NavigateTo(0, false);
+        }
+
+        private void RebuildActiveWorkflow()
+        {
+            _activePages.Clear();
+            if (_state.HasValidExistingInstall && _state.WorkflowMode == InstallWorkflowMode.UpgradePreserveConfig)
+            {
+                // Streamlined 3-step upgrade: Welcome -> Installing -> Finish
+                _activePages.Add(_allPages[0]);  // WelcomePage
+                _activePages.Add(_allPages[5]);  // InstallingPage
+                _activePages.Add(_allPages[10]); // FinishPage
+            }
+            else
+            {
+                _activePages.AddRange(_allPages);
+            }
+
+            _sidebar.Children.Clear();
+            _navItems.Clear();
+            _navIndicators.Clear();
+            _navNumbers.Clear();
+
+            for (int i = 0; i < _activePages.Count; i++)
+            {
+                Grid itemGrid = new Grid();
+                itemGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(4) });
+                itemGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+
+                Border indicator = new Border
+                {
+                    Width = 3,
+                    Height = 16,
+                    CornerRadius = new CornerRadius(1.5),
+                    VerticalAlignment = VerticalAlignment.Center,
+                    Visibility = Visibility.Collapsed
+                };
+                indicator.SetResourceReference(Border.BackgroundProperty, "AccentBrush");
+                itemGrid.Children.Add(indicator);
+                _navIndicators.Add(indicator);
+
+                TextBlock numTb = new TextBlock
+                {
+                    Text = (i + 1).ToString(),
+                    FontSize = 13,
+                    FontWeight = FontWeights.SemiBold,
+                    HorizontalAlignment = HorizontalAlignment.Center,
+                    VerticalAlignment = VerticalAlignment.Center
+                };
+                Grid.SetColumn(numTb, 1);
+                itemGrid.Children.Add(numTb);
+                _navNumbers.Add(numTb);
+
+                Border navPill = new Border
+                {
+                    CornerRadius = new CornerRadius(6),
+                    Height = 34,
+                    Margin = new Thickness(0, 0, 0, 4),
+                    ToolTip = string.Format("{0}. {1}", i + 1, _activePages[i].StepTitle),
+                    Child = itemGrid
+                };
+                _navItems.Add(navPill);
+                _sidebar.Children.Add(navPill);
+            }
+        }
+
+        public void OnWorkflowModeChanged()
+        {
+            RebuildActiveWorkflow();
+            UpdateSidebar();
+            RefreshNavButtons();
+        }
+
+        private void ToggleTheme()
+        {
+            _state.IsDarkTheme = !_state.IsDarkTheme;
+            _themeBtn.Content = _state.IsDarkTheme ? "\u2600" : "\u263E";
+            FluentTheme.ApplyWin11Backdrop(this, _state.IsDarkTheme);
+        }
+
+        private void OnWindowClosing(object sender, System.ComponentModel.CancelEventArgs e)
+        {
+            IWizardPage cur = _activePages[_currentIndex];
+            if (_currentIndex == _activePages.Count - 1) return;
+
+            if (cur.IsBusy)
+            {
+                MessageBoxResult res = MessageBox.Show(
+                    "当前正在执行安装或模型下载任务，确定要中止并退出向导吗？",
+                    "确认取消",
+                    MessageBoxButton.YesNo,
+                    MessageBoxImage.Warning);
+                if (res != MessageBoxResult.Yes)
+                {
+                    e.Cancel = true;
+                    return;
+                }
+                InstallingPage ip = cur as InstallingPage;
+                if (ip != null) ip.CancelIfRunning();
+                ModelDetailPage md = cur as ModelDetailPage;
+                if (md != null) md.CancelDownloadIfRunning();
+            }
+        }
+
+        public void NavigateTo(int index, bool animate)
+        {
+            if (index < 0 || index >= _activePages.Count) return;
+            _currentIndex = index;
+            IWizardPage page = _activePages[index];
+
+            _pageHost.Content = page.View;
+            _contentScroll.ScrollToTop();
+
+            if (animate)
+            {
+                DoubleAnimation fade = new DoubleAnimation(0.0, 1.0, TimeSpan.FromMilliseconds(170));
+                _pageHost.BeginAnimation(OpacityProperty, fade);
+            }
+
+            page.OnEnter(_state, this);
+            _pageTitleText.Text = page.PageTitle;
+            _pageSubtitleText.Text = page.PageSubtitle;
+            UpdateSidebar();
+            RefreshNavButtons();
+        }
+
+        private void UpdateSidebar()
+        {
+            for (int i = 0; i < _activePages.Count; i++)
+            {
+                bool isCurrent = i == _currentIndex;
+                bool isDone = i < _currentIndex;
+
+                _navIndicators[i].Visibility = isCurrent ? Visibility.Visible : Visibility.Collapsed;
+                if (isCurrent)
+                {
+                    _navItems[i].SetResourceReference(Border.BackgroundProperty, "AccentTintBrush");
+                }
+                else
+                {
+                    _navItems[i].Background = System.Windows.Media.Brushes.Transparent;
+                }
+
+                _navNumbers[i].Text = (i + 1).ToString();
+                _navNumbers[i].FontWeight = isCurrent ? FontWeights.Bold : FontWeights.SemiBold;
+                _navNumbers[i].SetResourceReference(TextBlock.ForegroundProperty,
+                    isCurrent ? "AccentBrush" : (isDone ? "SuccessBrush" : "TextTertiaryBrush"));
+            }
+        }
+
+        public void RefreshNavButtons()
+        {
+            IWizardPage page = _activePages[_currentIndex];
+            _nextBtn.Content = page.NextButtonText;
+            _nextBtn.IsEnabled = page.CanGoNext;
+
+            bool allowBack = page.CanGoBack && _currentIndex > 0;
+            // Once core install succeeded, don't go back to InstallingPage or earlier
+            if (_state.CoreInstallSucceeded && _currentIndex == 6)
+            {
+                allowBack = false;
+            }
+            _backBtn.IsEnabled = allowBack && !page.IsBusy;
+            _backBtn.Visibility = (_currentIndex == 0 || _currentIndex == _activePages.Count - 1) ? Visibility.Collapsed : Visibility.Visible;
+            _cancelBtn.Visibility = (_currentIndex == _activePages.Count - 1) ? Visibility.Collapsed : Visibility.Visible;
+            _cancelBtn.IsEnabled = !page.IsBusy;
+        }
+
+        public void GoNext()
+        {
+            IWizardPage page = _activePages[_currentIndex];
+            if (!page.OnNext(_state, this)) return;
+
+            if (_currentIndex >= _activePages.Count - 1)
+            {
+                Close();
+                return;
+            }
+
+            int nextIdx = _currentIndex + 1;
+            if (page is ModelModePage && _state.ModelMode == ModelConfigMode.Skip)
+            {
+                nextIdx = _currentIndex + 2; // Skip ModelDetailPage directly to NetworkConfigPage
+            }
+            NavigateTo(nextIdx, true);
+        }
+
+        public void GoBack()
+        {
+            if (_currentIndex <= 0) return;
+            if (_state.CoreInstallSucceeded && _currentIndex <= 6) return;
+
+            IWizardPage page = _activePages[_currentIndex];
+            int prevIdx = _currentIndex - 1;
+            if (page is NetworkConfigPage && _state.ModelMode == ModelConfigMode.Skip)
+            {
+                prevIdx = _currentIndex - 2; // Jump back over skipped ModelDetailPage to ModelModePage
+            }
+            NavigateTo(prevIdx, true);
+        }
+
+        public void VerifyAllPagesForTest()
+        {
+            // Cycle Light/Dark and verify both 3-step UpgradePreserveConfig and 11-step FreshInstall workflows
+            FluentTheme.ApplyPalette(Resources, false);
+            FluentTheme.ApplyPalette(Resources, true);
+
+            // 1) Verify 3-step UpgradePreserveConfig workflow
+            _state.HasValidExistingInstall = true;
+            _state.WorkflowMode = InstallWorkflowMode.UpgradePreserveConfig;
+            RebuildActiveWorkflow();
+            for (int i = 0; i < _activePages.Count; i++)
+            {
+                _currentIndex = i;
+                _pageHost.Content = _activePages[i].View;
+                if (!(_activePages[i] is InstallingPage))
+                {
+                    _activePages[i].OnEnter(_state, this);
+                }
+                _pageTitleText.Text = _activePages[i].PageTitle;
+                _pageSubtitleText.Text = _activePages[i].PageSubtitle;
+                UpdateSidebar();
+                RefreshNavButtons();
+            }
+
+            // 2) Verify full 11-step FreshInstall workflow
+            _state.HasValidExistingInstall = false;
+            _state.WorkflowMode = InstallWorkflowMode.FreshInstall;
+            RebuildActiveWorkflow();
+            for (int i = 0; i < _activePages.Count; i++)
+            {
+                _currentIndex = i;
+                _pageHost.Content = _activePages[i].View;
+                if (!(_activePages[i] is InstallingPage))
+                {
+                    if (_activePages[i] is ModelDetailPage)
+                    {
+                        _state.ModelMode = ModelConfigMode.AutoDownload;
+                        _activePages[i].OnEnter(_state, this);
+                        _state.ModelMode = ModelConfigMode.ManualPaths;
+                        _activePages[i].OnEnter(_state, this);
+                    }
+                    else
+                    {
+                        _activePages[i].OnEnter(_state, this);
+                    }
+                }
+                _pageTitleText.Text = _activePages[i].PageTitle;
+                _pageSubtitleText.Text = _activePages[i].PageSubtitle;
+                UpdateSidebar();
+                RefreshNavButtons();
+            }
+        }
+    }
+}

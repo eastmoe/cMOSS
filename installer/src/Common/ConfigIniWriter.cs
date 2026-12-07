@@ -1,0 +1,175 @@
+using System;
+using System.IO;
+using System.Text;
+
+namespace cMOSS.Installer.Common
+{
+    internal sealed class CmossConfig
+    {
+        public string Host = "127.0.0.1";
+        public int Port = 8189;
+        public bool AutoOpen = true;
+
+        public string DitDir = "";
+        public string DefaultDitPath = "";
+        public string TeDir = "";
+        public string DefaultTePath = "";
+        public string VaeDir = "";
+        public string DefaultVaePath = "";
+        public string LoraDir = "";
+
+        public bool KeepDitOnGpu = true;
+        public double VramBudgetGb = 0.0;
+
+        public string OutputDir = "outputs";
+        public string WebDirOverride = "";
+    }
+
+    internal static class ConfigIniWriter
+    {
+        public static void Write(string iniPath, CmossConfig cfg)
+        {
+            string dir = Path.GetDirectoryName(iniPath);
+            if (!string.IsNullOrEmpty(dir) && !Directory.Exists(dir))
+            {
+                Directory.CreateDirectory(dir);
+            }
+
+            StringBuilder sb = new StringBuilder();
+            sb.Append("# cMOSS 配置文件 (UTF-8)\n");
+            sb.Append("# 请根据本机实际路径修改下方配置，保存后重新运行 cmoss.exe。\n");
+            sb.Append("# 注意区分路径类型：*_dir 结尾均填写【目录路径（文件夹）】，*_path 结尾均填写【具体文件地址】。\n");
+            sb.Append("# 启动时会校验 DiT、文本编码器 (TE) 和 VAE 模型是否存在（至少各需找到 1 个有效模型）；LoRA 为可选项，不校验。\n");
+            sb.Append("# 若同时传入命令行参数（如 --port、--no-open），命令行参数将覆盖本文件中的对应项。\n\n");
+
+            sb.Append("[server]\n");
+            sb.Append("# HTTP 服务监听地址（仅本机使用 127.0.0.1，局域网访问可改为 0.0.0.0）\n");
+            sb.AppendFormat("host = {0}\n", cfg.Host ?? "127.0.0.1");
+            sb.Append("# HTTP 服务端口（1-65535）\n");
+            sb.AppendFormat("port = {0}\n", cfg.Port);
+            sb.Append("# 启动时是否自动打开浏览器（true / false）\n");
+            sb.AppendFormat("auto_open = {0}\n\n", cfg.AutoOpen ? "true" : "false");
+
+            sb.Append("[models]\n");
+            sb.Append("# 【填目录路径】扩散模型 (DiT) 所在文件夹（扫描其中的 .safetensors / .gguf），示例: C:\\models\\diffusion_models\n");
+            sb.AppendFormat("dit_dir = {0}\n", cfg.DitDir ?? "");
+            sb.Append("# 【填文件地址，可选】默认 DiT 模型文件的完整路径，或相对于 dit_dir 的文件名；留空则从 dit_dir 自动选择\n");
+            sb.Append("# 示例: C:\\models\\diffusion_models\\moss_image_sft_int8_convrot.safetensors\n");
+            sb.AppendFormat("default_dit_path = {0}\n", cfg.DefaultDitPath ?? "");
+            sb.Append("# 【填目录路径】文本编码器 (Qwen3.5-9B) 所在文件夹（扫描其中的 .safetensors），示例: C:\\models\\text_encoders\n");
+            sb.AppendFormat("te_dir = {0}\n", cfg.TeDir ?? "");
+            sb.Append("# 【填文件地址，可选】默认文本编码器 (TE) 模型文件的完整路径，或相对于 te_dir 的文件名；留空则从 te_dir 自动选择\n");
+            sb.Append("# 示例: C:\\models\\text_encoders\\qwen3.5-9b.safetensors\n");
+            sb.AppendFormat("default_te_path = {0}\n", cfg.DefaultTePath ?? "");
+            sb.Append("# 【填目录路径】VAE 解码器 (FLUX.2) 所在文件夹（扫描其中的 .safetensors），示例: C:\\models\\vae\n");
+            sb.AppendFormat("vae_dir = {0}\n", cfg.VaeDir ?? "");
+            sb.Append("# 【填文件地址，可选】默认 VAE 模型文件的完整路径，或相对于 vae_dir 的文件名；留空则从 vae_dir 自动选择\n");
+            sb.Append("# 示例: C:\\models\\vae\\flux2-vae.safetensors\n");
+            sb.AppendFormat("default_vae_path = {0}\n", cfg.DefaultVaePath ?? "");
+            sb.Append("# 【填目录路径，可选】LoRA 所在根目录（支持递归扫描子目录及同名 .png/.jpg/.webp 预览图；无需 LoRA 可留空）\n");
+            sb.Append("# 示例: C:\\models\\loras\n");
+            sb.AppendFormat("lora_dir = {0}\n\n", cfg.LoraDir ?? "");
+
+            sb.Append("[memory]\n");
+            sb.Append("# 空闲时保留上次未应用 LoRA 的 DiT 权重，可在显存不足时自动释放（true / false）\n");
+            sb.AppendFormat("keep_dit_on_gpu = {0}\n", cfg.KeepDitOnGpu ? "true" : "false");
+            sb.Append("# 本进程推理显存预算（GiB），0 = 自动（最多 24 GiB）\n");
+            sb.AppendFormat("vram_budget_gb = {0}\n\n", cfg.VramBudgetGb.ToString(System.Globalization.CultureInfo.InvariantCulture));
+
+            sb.Append("[storage]\n");
+            sb.Append("# 【填目录路径】生成图像输出文件夹（可填绝对路径或相对于本配置文件的相对路径），示例: outputs 或 D:\\cMOSS\\outputs\n");
+            sb.AppendFormat("output_dir = {0}\n", string.IsNullOrEmpty(cfg.OutputDir) ? "outputs" : cfg.OutputDir);
+            sb.Append("# 【填目录路径，可选】前端静态资源覆盖文件夹（开发调试用，留空则使用内嵌资源）\n");
+            sb.AppendFormat("web_dir_override = {0}\n", cfg.WebDirOverride ?? "");
+
+            File.WriteAllText(iniPath, sb.ToString(), new UTF8Encoding(false));
+        }
+
+        public static CmossConfig ReadIfExists(string iniPath)
+        {
+            CmossConfig cfg = new CmossConfig();
+            if (!File.Exists(iniPath)) return cfg;
+
+            string section = "";
+            foreach (string rawLine in File.ReadAllLines(iniPath, Encoding.UTF8))
+            {
+                string line = rawLine.Trim();
+                if (line.Length == 0 || line[0] == '#' || line[0] == ';') continue;
+                if (line[0] == '[' && line[line.Length - 1] == ']')
+                {
+                    section = line.Substring(1, line.Length - 2).Trim().ToLowerInvariant();
+                    continue;
+                }
+                int eq = line.IndexOf('=');
+                if (eq <= 0) continue;
+                string key = line.Substring(0, eq).Trim().ToLowerInvariant();
+                string val = line.Substring(eq + 1).Trim().Trim('"');
+
+                if (section == "server")
+                {
+                    if (key == "host" && !string.IsNullOrEmpty(val)) cfg.Host = val;
+                    else if (key == "port")
+                    {
+                        int p;
+                        if (int.TryParse(val, out p) && p >= 1 && p <= 65535) cfg.Port = p;
+                    }
+                    else if (key == "auto_open")
+                    {
+                        cfg.AutoOpen = val == "true" || val == "1" || val == "yes" || val == "on";
+                    }
+                }
+                else if (section == "models")
+                {
+                    if (key == "dit_dir") cfg.DitDir = val;
+                    else if (key == "default_dit_path") cfg.DefaultDitPath = val;
+                    else if (key == "te_dir") cfg.TeDir = val;
+                    else if (key == "default_te_path") cfg.DefaultTePath = val;
+                    else if (key == "vae_dir") cfg.VaeDir = val;
+                    else if (key == "default_vae_path") cfg.DefaultVaePath = val;
+                    else if (key == "lora_dir") cfg.LoraDir = val;
+                }
+                else if (section == "memory")
+                {
+                    if (key == "keep_dit_on_gpu")
+                        cfg.KeepDitOnGpu = val == "true" || val == "1" || val == "yes" || val == "on";
+                    else if (key == "vram_budget_gb")
+                    {
+                        double b;
+                        if (double.TryParse(val, System.Globalization.NumberStyles.Any, System.Globalization.CultureInfo.InvariantCulture, out b) && b >= 0)
+                            cfg.VramBudgetGb = b;
+                    }
+                }
+                else if (section == "storage")
+                {
+                    if (key == "output_dir" && !string.IsNullOrEmpty(val)) cfg.OutputDir = val;
+                    else if (key == "web_dir_override") cfg.WebDirOverride = val;
+                }
+            }
+            return cfg;
+        }
+
+        public static int ScanModelCount(string dir, params string[] extensions)
+        {
+            if (string.IsNullOrEmpty(dir) || !Directory.Exists(dir)) return 0;
+            int count = 0;
+            try
+            {
+                foreach (string f in Directory.GetFiles(dir))
+                {
+                    string ext = Path.GetExtension(f).ToLowerInvariant();
+                    foreach (string allowed in extensions)
+                    {
+                        if (ext == allowed)
+                        {
+                            FileInfo fi = new FileInfo(f);
+                            if (fi.Length > 0) count++;
+                            break;
+                        }
+                    }
+                }
+            }
+            catch { }
+            return count;
+        }
+    }
+}

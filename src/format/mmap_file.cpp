@@ -2,11 +2,9 @@
 
 #include <windows.h>
 
-#include <cstring>
+#include <algorithm>
 #include <new>
-#include <sstream>
 #include <utility>
-#include <vector>
 
 namespace cmoss {
 
@@ -93,10 +91,28 @@ void MmapFile::close() {
 bool MmapFile::cache_in_pageable_ram() {
     if (cached_bytes_) return true;
     if (!view_) return false;
-    const uint64_t bytes = size_;
-    auto copy = std::unique_ptr<uint8_t[]>(new (std::nothrow) uint8_t[static_cast<size_t>(bytes)]);
+
+    // Let Windows read ahead while filling the RAM cache. Reopen by handle
+    // so the sequential reader refers to the same file as the mapping.
+    HANDLE sequential = ReOpenFile(file_handle_, GENERIC_READ,
+                                   FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                   FILE_FLAG_SEQUENTIAL_SCAN);
+    if (sequential == INVALID_HANDLE_VALUE) return false;
+    const std::unique_ptr<void, decltype(&CloseHandle)> source(sequential, CloseHandle);
+
+    const size_t bytes = static_cast<size_t>(size_);
+    auto copy = std::unique_ptr<uint8_t[]>(new (std::nothrow) uint8_t[bytes]);
     if (!copy) return false;
-    std::memcpy(copy.get(), view_, static_cast<size_t>(bytes));
+    constexpr size_t chunk_bytes = 8 * 1024 * 1024;
+    for (size_t offset = 0; offset < bytes;) {
+        const DWORD requested = static_cast<DWORD>(std::min(chunk_bytes, bytes - offset));
+        DWORD bytes_read = 0;
+        if (!ReadFile(source.get(), copy.get() + offset, requested, &bytes_read, nullptr) || bytes_read == 0) {
+            return false;
+        }
+        offset += bytes_read;
+    }
+
     close();
     size_ = bytes;
     cached_bytes_ = std::move(copy);

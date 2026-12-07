@@ -150,7 +150,7 @@ Status MossDiT::load(
 
 template <typename Lookup>
 Status MossDiT::load_weights(
-    const Lookup& find,
+    const Lookup& find_tensor,
     const std::unordered_map<std::string, ComfyQuantMeta>& cq_map,
     VramArena& arena,
     PinnedStagingPool& staging,
@@ -168,6 +168,15 @@ Status MossDiT::load_weights(
     auto gemm_res = GemmContext::create();
     if (!gemm_res.ok()) return gemm_res.status();
     gemm_ = std::move(gemm_res).value();
+
+    // SAM MOSS keeps both tensors and quantization metadata under this prefix.
+    const std::string wrapped_prefix = "model.diffusion_model.";
+    const std::string anchor = "video_embedder.weight";
+    std::string checkpoint_prefix;
+    if (!find_tensor(anchor) && find_tensor(wrapped_prefix + anchor)) {
+        checkpoint_prefix = wrapped_prefix;
+    }
+    auto find = [&](const std::string& name) { return find_tensor(checkpoint_prefix + name); };
 
     fused_qkv_ = find("layers.0.proj.qkv.weight").has_value();
     has_int8_weights_ = false;
@@ -240,7 +249,7 @@ Status MossDiT::load_weights(
         if (w_desc->gguf_type) {
             CMOSS_RETURN_IF_ERROR(upload_gguf(*w_desc, w_name, lw));
         } else if (w_desc->dtype == DType::I8) {
-            const auto cq_it = cq_map.find(prefix);
+            const auto cq_it = cq_map.find(checkpoint_prefix + prefix);
             if (cq_it == cq_map.end() || cq_it->second.format != "int8_tensorwise") {
                 return Status::Error(ErrorCode::ParseError, "Missing int8_tensorwise comfy_quant for " + prefix);
             }

@@ -178,7 +178,7 @@ private:
 
     template <typename Lookup>
     Status load_weights(
-        const Lookup& find,
+        const Lookup& find_tensor,
         const std::unordered_map<std::string, ComfyQuantMeta>& cq_map,
         VramArena& arena,
         PinnedStagingPool& staging,

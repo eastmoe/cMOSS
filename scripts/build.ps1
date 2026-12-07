@@ -10,7 +10,9 @@ param(
     [string[]]$RocmArch = @('gfx9-generic', 'gfx10-1-generic', 'gfx10-3-generic', 'gfx11-generic', 'gfx12-generic'),
     [string]$Version,
     [string]$DistDir = 'build/dist',
-    [switch]$SkipPackage
+    [switch]$SkipPackage,
+    [switch]$SkipInstaller,
+    [ValidateSet('Auto', 'Embedded', 'OnlineOnly')][string]$InstallerBundleMode = 'Auto'
 )
 
 $ErrorActionPreference = 'Stop'
@@ -335,6 +337,18 @@ try {
         Copy-Item -LiteralPath (Join-Path $binFull 'cmoss.exe') -Destination $exeDistPath -Force
         $exeSizeMb = [math]::Round((Get-Item -LiteralPath $exeDistPath).Length / 1MB, 2)
         Write-Host "Staged standalone exe: $exeDistPath ($exeSizeMb MB)"
+
+        if (-not $SkipInstaller) {
+            $installerScript = Join-Path $root 'installer\build_installer.ps1'
+            if (-not (Test-Path -LiteralPath $installerScript -PathType Leaf)) {
+                throw "Installer build script not found: $installerScript"
+            }
+            Write-Host "Building installer (BundleMode=$InstallerBundleMode)..."
+            & $installerScript -Version $Version -DistDir $DistDir -OutputDir $DistDir -BundleMode $InstallerBundleMode
+            if ($LASTEXITCODE -ne 0) {
+                throw "Installer build failed with exit code $LASTEXITCODE"
+            }
+        }
     }
 } finally {
     Pop-Location

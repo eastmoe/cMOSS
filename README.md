@@ -22,8 +22,10 @@ cMOSS 是一个专为 MOSS-Image 打造的本地文生图推理程序，内置�
 | 模型 | 支持的权重 |
 | --- | --- |
 | MOSS-Image DiT | Safetensors（BF16、INT8 ConvRot、FP16）、GGUF（Q4_K_M、Q4_0、Q6_K、Q8_0） |
+| SAM MOSS 3.3 DiT | Safetensors（`sam_moss33_int8_convrot.safetensors`） |
 | Qwen3.5-9B 文本编码器 | BF16、INT8 ConvRot、W4A8 GPTQ、FP16 |
 
+- **SAM MOSS 3.3** 沿用 MOSS-Image 的 Qwen3.5-9B 文本编码器和 FLUX.2 VAE。可在 `[models]` 中将 `dit_dir` 指向 `C:\comfyui\models\diffusion_models`，然后在 WebUI 的扩散模型列表中选择 `sam_moss33_int8_convrot`。如需默认使用它，可将 `default_dit_path` 设为 `sam_moss33_int8_convrot.safetensors`。
 - **NVIDIA** 使用 CUDA 12.9 和 CUTLASS 构建，面向计算能力 5.0 及以上的显卡，需要兼容的 NVIDIA 驱动。`sm_70`（如 Tesla V100）自动使用 `SM70_VOLTA` 优化路径，其余显卡使用 `GENERIC_CUDA`。驱动首次加载通用内核时可能需要即时编译 PTX。
 - **AMD** 使用 ROCm 10.2 的 HIP 构建，GEMM 由随程序编译的 HIP 内核执行。需要兼容的 AMD 驱动，默认构建 `gfx9-generic`、`gfx10-1-generic`、`gfx10-3-generic`、`gfx11-generic` 和 `gfx12-generic` 架构族内核。
 
