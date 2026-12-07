@@ -1,5 +1,5 @@
 #pragma once
 
 namespace cmoss {
-inline constexpr const char* kVersion = "0.0.3";
+inline constexpr const char* kVersion = "0.0.4";
 } // namespace cmoss
