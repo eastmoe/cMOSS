@@ -12,7 +12,8 @@ param(
     [string]$DistDir = 'build/dist',
     [switch]$SkipPackage,
     [switch]$SkipInstaller,
-    [ValidateSet('Auto', 'Embedded', 'OnlineOnly')][string]$InstallerBundleMode = 'Auto'
+    [ValidateSet('Auto', 'Embedded', 'OnlineOnly')][string]$InstallerBundleMode = 'Auto',
+    [ValidateRange(1, 256)][int]$Jobs = 14
 )
 
 $ErrorActionPreference = 'Stop'
@@ -35,6 +36,160 @@ function Copy-FileIfChanged {
         }
     }
     Copy-Item -LiteralPath $SourcePath -Destination $dstPath -Force
+}
+
+function Get-BuildEnvironment {
+    param(
+        [Parameter(Mandatory)][string]$VcVarsPath,
+        [Parameter(Mandatory)][string]$MsvcVersion,
+        [string]$PrependPath
+    )
+    $envLines = & cmd.exe /d /c "call `"$VcVarsPath`" -vcvars_ver=$MsvcVersion >nul && set"
+    if ($LASTEXITCODE -ne 0) {
+        throw "Failed to initialize Visual Studio build environment ($VcVarsPath)."
+    }
+    $envMap = New-Object 'System.Collections.Generic.Dictionary[string,string]' ([StringComparer]::OrdinalIgnoreCase)
+    foreach ($line in $envLines) {
+        $eq = $line.IndexOf('=')
+        if ($eq -le 0) { continue }
+        $key = $line.Substring(0, $eq)
+        $val = $line.Substring($eq + 1)
+        $envMap[$key] = $val
+    }
+    if ($PrependPath) {
+        $existingPath = if ($envMap.ContainsKey('PATH')) { $envMap['PATH'] } else { '' }
+        $envMap['PATH'] = if ($existingPath) { "$PrependPath;$existingPath" } else { $PrependPath }
+    }
+    return $envMap
+}
+
+function Resolve-ToolPath {
+    param(
+        [Parameter(Mandatory)][string]$ToolName,
+        [Parameter(Mandatory)]$EnvMap
+    )
+    if ([IO.Path]::IsPathRooted($ToolName)) {
+        if (Test-Path -LiteralPath $ToolName -PathType Leaf) { return $ToolName }
+        throw "Required tool not found: $ToolName"
+    }
+    $pathValue = if ($EnvMap.ContainsKey('PATH')) { $EnvMap['PATH'] } else { '' }
+    foreach ($dir in ($pathValue -split ';')) {
+        $trimmed = $dir.Trim()
+        if (-not $trimmed) { continue }
+        $candidate = Join-Path $trimmed $ToolName
+        if (Test-Path -LiteralPath $candidate -PathType Leaf) {
+            return $candidate
+        }
+    }
+    throw "Could not resolve '$ToolName' from build PATH."
+}
+
+function Invoke-BuildJobs {
+    param(
+        [Parameter(Mandatory)][object[]]$JobsList,
+        [Parameter(Mandatory)]$EnvMap,
+        [Parameter(Mandatory)][string]$WorkingDirectory,
+        [Parameter(Mandatory)][int]$MaxSlots
+    )
+    $pending = [System.Collections.Generic.List[object]]::new()
+    foreach ($j in $JobsList) { $pending.Add($j) }
+    $running = [System.Collections.Generic.List[object]]::new()
+    $usedSlots = 0
+
+    try {
+        while ($pending.Count -gt 0 -or $running.Count -gt 0) {
+            $launched = $true
+            while ($launched -and $pending.Count -gt 0) {
+                $launched = $false
+                for ($i = 0; $i -lt $pending.Count; $i++) {
+                    $job = $pending[$i]
+                    $rawWeight = if ($null -ne $job.Weight) { [int]$job.Weight } else { 1 }
+                    $effectiveWeight = [Math]::Max(1, [Math]::Min($rawWeight, $MaxSlots))
+                    if ($running.Count -eq 0 -or ($usedSlots + $effectiveWeight -le $MaxSlots)) {
+                        $pending.RemoveAt($i)
+                        $psi = [System.Diagnostics.ProcessStartInfo]::new()
+                        $psi.FileName = $job.FilePath
+                        $psi.Arguments = $job.Arguments
+                        $psi.WorkingDirectory = $WorkingDirectory
+                        $psi.UseShellExecute = $false
+                        $psi.RedirectStandardOutput = $true
+                        $psi.RedirectStandardError = $true
+                        $psi.CreateNoWindow = $true
+                        $psi.EnvironmentVariables.Clear()
+                        foreach ($kv in $EnvMap.GetEnumerator()) {
+                            $psi.EnvironmentVariables[$kv.Key] = $kv.Value
+                        }
+                        $proc = [System.Diagnostics.Process]::new()
+                        $proc.StartInfo = $psi
+                        if (-not $proc.Start()) {
+                            throw "Failed to start build job '$($job.Label)'"
+                        }
+                        $outTask = $proc.StandardOutput.ReadToEndAsync()
+                        $errTask = $proc.StandardError.ReadToEndAsync()
+                        $running.Add([PSCustomObject]@{
+                            Job     = $job
+                            Process = $proc
+                            OutTask = $outTask
+                            ErrTask = $errTask
+                            Weight  = $effectiveWeight
+                        })
+                        $usedSlots += $effectiveWeight
+                        $launched = $true
+                        break
+                    }
+                }
+            }
+
+            if ($running.Count -eq 0) { break }
+
+            $completedIdx = -1
+            while ($completedIdx -lt 0) {
+                for ($i = 0; $i -lt $running.Count; $i++) {
+                    if ($running[$i].Process.HasExited) {
+                        $completedIdx = $i
+                        break
+                    }
+                }
+                if ($completedIdx -lt 0) {
+                    Start-Sleep -Milliseconds 50
+                }
+            }
+
+            $entry = $running[$completedIdx]
+            $running.RemoveAt($completedIdx)
+            $usedSlots -= $entry.Weight
+
+            $proc = $entry.Process
+            $proc.WaitForExit()
+            $stdout = $entry.OutTask.GetAwaiter().GetResult()
+            $stderr = $entry.ErrTask.GetAwaiter().GetResult()
+            $exitCode = $proc.ExitCode
+            $proc.Dispose()
+
+            if ($exitCode -ne 0) {
+                Write-Host "Build job failed [$($entry.Job.Label)] (exit code $exitCode):" -ForegroundColor Red
+                Write-Host "  Command: `"$($entry.Job.FilePath)`" $($entry.Job.Arguments)"
+                if ($stdout -and $stdout.Trim()) { Write-Host $stdout.TrimEnd() }
+                if ($stderr -and $stderr.Trim()) { Write-Host $stderr.TrimEnd() }
+                throw "Build failed at '$($entry.Job.Label)' with exit code $exitCode"
+            }
+
+            if ($stdout -and $stdout.Trim()) { Write-Host $stdout.TrimEnd() }
+            if ($stderr -and $stderr.Trim()) { Write-Host $stderr.TrimEnd() }
+        }
+    } finally {
+        foreach ($entry in $running) {
+            try {
+                if (-not $entry.Process.HasExited) {
+                    $entry.Process.Kill()
+                    $entry.Process.WaitForExit(3000) | Out-Null
+                }
+            } catch {
+            } finally {
+                $entry.Process.Dispose()
+            }
+        }
+    }
 }
 
 if (-not $Version) {
@@ -90,9 +245,13 @@ try {
     }
     New-Item -ItemType Directory -Path $objDir, $binDir -Force | Out-Null
 
-    $clOpt = if ($Configuration -eq 'Debug') { '/Od /Zi' } else { '/O2 /DNDEBUG' }
+    $clOpt = if ($Configuration -eq 'Debug') {
+        if ($Backend -eq 'CUDA') { "/Od /Zi /FS /Fd`"$objDir/cmoss_host.pdb`"" } else { '/Od /Zi' }
+    } else {
+        '/O2 /DNDEBUG'
+    }
     $clBase = "/nologo /c /std:c++20 /EHsc /MD /utf-8 /W3 /DNOMINMAX /DWIN32_LEAN_AND_MEAN /D_WIN32_WINNT=0x0A00 $clOpt /Iinclude /Ithird_party"
-    $commands = @("call `"$vc`" -vcvars_ver=$MsvcVersion")
+    $rocmBin = $null
     if ($Backend -eq 'ROCm') {
         if (-not $RocmPath) {
             $rocmSdk = Join-Path $root '.venv\Scripts\rocm-sdk.exe'
@@ -119,11 +278,12 @@ try {
         }
         $hipDlls = @(Get-ChildItem -LiteralPath $rocmBin -Filter 'amdhip64*.dll' -File)
         if (-not $hipDlls) { throw "HIP runtime DLL was not found in $rocmBin" }
-        $commands += "set `"PATH=$rocmBin;%PATH%`""
         $clBase += " /DCMOSS_USE_ROCM /D__HIP_PLATFORM_AMD__ /I`"$RocmPath\include`""
         $hipOpt = if ($Configuration -eq 'Debug') { '-O0 -g' } else { '-O3 -DNDEBUG' }
-        $hipArch = ($RocmArch | Select-Object -Unique | ForEach-Object { "--offload-arch=$_" }) -join ' '
-        $gpuCompile = "`"$hip`" -x hip -std=c++20 $hipOpt -fms-runtime-lib=dll -fexceptions -fcxx-exceptions -DCMOSS_USE_ROCM -DNOMINMAX -DWIN32_LEAN_AND_MEAN -Iinclude -Ithird_party --rocm-path=`"$RocmPath`" --rocm-device-lib-path=`"$bitcodeDir`" -mcode-object-version=6 $hipArch -c"
+        $uniqueRocmArch = @($RocmArch | Select-Object -Unique)
+        $rocmArchCount = $uniqueRocmArch.Count
+        $hipArch = ($uniqueRocmArch | ForEach-Object { "--offload-arch=$_" }) -join ' '
+        $gpuCompileArgs = "-x hip -std=c++20 $hipOpt -fms-runtime-lib=dll -fexceptions -fcxx-exceptions -DCMOSS_USE_ROCM -DNOMINMAX -DWIN32_LEAN_AND_MEAN -Iinclude -Ithird_party --rocm-path=`"$RocmPath`" --rocm-device-lib-path=`"$bitcodeDir`" -mcode-object-version=6 $hipArch -c"
         $libs = "`"$RocmPath\lib\amdhip64.lib`""
         $rocmSdkExe = Join-Path $root '.venv\Scripts\rocm-sdk.exe'
         $rocmVerRaw = $null
@@ -163,12 +323,13 @@ try {
         $platformTag = "win-$backendTag"
         $hostCompiler = 'cl.exe'
         $clBase += " /I`"$cudaPath\include`""
-        $nvccOpt = if ($Configuration -eq 'Debug') { '-G -O0 -lineinfo' } else { '-O3 -lineinfo' }
-        $gpuCompile = "`"$nvcc`" -std=c++20 $nvccOpt --cudart=shared -Xptxas=-v -Xcompiler=/MD,/utf-8,/EHsc,/DNOMINMAX,/DWIN32_LEAN_AND_MEAN -Iinclude -Ithird_party -c"
+        $nvccOpt = if ($Configuration -eq 'Debug') { '-G -O0' } else { '-O3' }
+        $gpuCompileArgs = "-std=c++20 $nvccOpt --cudart=shared --compress-mode=size -Xptxas=-v -Xcompiler=/MD,/utf-8,/EHsc,/DNOMINMAX,/DWIN32_LEAN_AND_MEAN -Iinclude -Ithird_party -c"
         $sm70Arch = '-gencode arch=compute_70,code=sm_70'
-        # Keep native SM70 code for the shared kernels and PTX for driver JIT on other GPUs.
-        $sharedCudaArch = "$sm70Arch -gencode arch=compute_50,code=compute_50 -gencode arch=compute_60,code=compute_60"
-        $cutlassArch = "$sharedCudaArch -gencode arch=compute_75,code=compute_75"
+        $ptxFallbackArch = '-gencode arch=compute_50,code=compute_50 -gencode arch=compute_60,code=compute_60'
+        # Compile native SASS for SM70/75/86/89/120 and keep PTX fallback for older/future GPUs.
+        $sharedCudaArch = "$sm70Arch -gencode arch=compute_75,code=sm_75 -gencode arch=compute_86,code=sm_86 -gencode arch=compute_89,code=sm_89 -gencode arch=compute_120,code=sm_120 $ptxFallbackArch"
+        $cutlassArch = "$sm70Arch -gencode arch=compute_75,code=[sm_75,compute_75] -gencode arch=compute_86,code=sm_86 -gencode arch=compute_89,code=sm_89 -gencode arch=compute_120,code=sm_120 $ptxFallbackArch"
         $libs = "`"$cudaPath\lib\x64\cuda.lib`" `"$cudaPath\lib\x64\cudart.lib`""
         $toolchain = "CUDA $cudaPath ($platformTag)"
     }
@@ -217,24 +378,11 @@ try {
 
     foreach ($src in $coreCpp) {
         $objName = ([IO.Path]::GetFileNameWithoutExtension($src)) + '.obj'
-        $objPath = "$objDir/$objName"
-        $coreObjs += $objPath
-        $commands += "`"$hostCompiler`" $clBase /Fo`"$objPath`" `"$src`""
+        $coreObjs += "$objDir/$objName"
     }
     foreach ($src in $gpuSources) {
         $objName = ([IO.Path]::GetFileNameWithoutExtension($src)) + '.cu.obj'
-        $objPath = "$objDir/$objName"
-        $coreObjs += $objPath
-        $arch = if ($Backend -eq 'CUDA') {
-            if ($src -eq $sm70Source) {
-                $sm70Arch
-            } elseif ($src -eq $cutlassSource) {
-                "$cutlassArch --expt-relaxed-constexpr -Xcompiler=/Zc:__cplusplus,/bigobj -Ithird_party/cutlass/include"
-            } else {
-                $sharedCudaArch
-            }
-        }
-        $commands += "$gpuCompile $arch `"$src`" -o `"$objPath`""
+        $coreObjs += "$objDir/$objName"
     }
 
     $serverLibs = "$libs icu.lib cabinet.lib shell32.lib ole32.lib ws2_32.lib user32.lib gdi32.lib"
@@ -255,26 +403,103 @@ try {
 
     foreach ($src in $serverCpp) {
         $objName = ([IO.Path]::GetFileNameWithoutExtension($src)) + '.obj'
-        $objPath = "$objDir/$objName"
-        $serverObjs += $objPath
-        $commands += "`"$hostCompiler`" $clBase /Fo`"$objPath`" `"$src`""
+        $serverObjs += "$objDir/$objName"
     }
-    $commands += "rc.exe /nologo /Iinclude /I. /fo `"$webResObj`" `"src/server/webui_resources.rc`""
     $serverObjArgs = (($serverObjs | ForEach-Object { "`"$_`"" }) -join ' ') + " `"$webResObj`""
 
     $entryObj = "$objDir/cmoss.obj"
-    $commands += "`"$hostCompiler`" $clBase /Fo`"$entryObj`" `"server/cmoss.cpp`""
-    $commands += "link.exe /nologo /SUBSYSTEM:WINDOWS /ENTRY:mainCRTStartup /MANIFEST:NO /OUT:`"$binDir/cmoss.exe`" $coreObjArgs $serverObjArgs `"$entryObj`" $serverLibs"
+    $allCpp = @($coreCpp) + @($serverCpp) + @('server/cmoss.cpp')
 
-    $batchLines = @('@echo off') + @($commands | ForEach-Object { "$_ || exit /b 1" })
-    $batchFile = Join-Path $root "$buildDir/run_build.cmd"
-    [IO.File]::WriteAllLines($batchFile, $batchLines, [Text.Encoding]::ASCII)
+    $buildEnv = Get-BuildEnvironment -VcVarsPath $vc -MsvcVersion $MsvcVersion -PrependPath $rocmBin
+    $hostTool = Resolve-ToolPath -ToolName $hostCompiler -EnvMap $buildEnv
+    $rcTool = Resolve-ToolPath -ToolName 'rc.exe' -EnvMap $buildEnv
+    $linkTool = Resolve-ToolPath -ToolName 'link.exe' -EnvMap $buildEnv
 
-    Write-Host "Building cMOSS ($Configuration, MSVC $MsvcVersion, $toolchain) -> $binDir/cmoss.exe..."
-    cmd.exe /d /c "`"$batchFile`""
-    if ($LASTEXITCODE -ne 0) {
-        throw "Build failed with exit code $LASTEXITCODE"
+    $compileJobs = @()
+    if ($Backend -eq 'CUDA') {
+        $cutlassThreads = [Math]::Min($Jobs, 7)
+        $msvcThreads = [Math]::Max(1, $Jobs - $cutlassThreads)
+        $sharedThreads = [Math]::Min($Jobs, 2)
+
+        $compileJobs += [PSCustomObject]@{
+            Label     = $cutlassSource
+            FilePath  = $nvcc
+            Arguments = "$gpuCompileArgs --threads $cutlassThreads $cutlassArch --expt-relaxed-constexpr -Xcompiler=/Zc:__cplusplus,/bigobj -Ithird_party/cutlass/include `"$cutlassSource`" -o `"$objDir/$(([IO.Path]::GetFileNameWithoutExtension($cutlassSource))).cu.obj`""
+            Weight    = $cutlassThreads
+        }
+        $cppArgs = ($allCpp | ForEach-Object { "`"$_`"" }) -join ' '
+        $compileJobs += [PSCustomObject]@{
+            Label     = "msvc ($($allCpp.Count) cpp, /MP$msvcThreads)"
+            FilePath  = $hostTool
+            Arguments = "$clBase /MP$msvcThreads /Fo`"$objDir/`" $cppArgs"
+            Weight    = $msvcThreads
+        }
+        foreach ($src in $gpuSources) {
+            if ($src -eq $cutlassSource) { continue }
+            $objPath = "$objDir/$(([IO.Path]::GetFileNameWithoutExtension($src))).cu.obj"
+            if ($src -eq $sm70Source) {
+                $compileJobs += [PSCustomObject]@{
+                    Label     = $src
+                    FilePath  = $nvcc
+                    Arguments = "$gpuCompileArgs --threads 1 $sm70Arch `"$src`" -o `"$objPath`""
+                    Weight    = 1
+                }
+            } else {
+                $compileJobs += [PSCustomObject]@{
+                    Label     = $src
+                    FilePath  = $nvcc
+                    Arguments = "$gpuCompileArgs --threads $sharedThreads $sharedCudaArch `"$src`" -o `"$objPath`""
+                    Weight    = $sharedThreads
+                }
+            }
+        }
+    } else {
+        $hipHeavySource = 'src/ops/rocm/hip_gemm.cu'
+        $hipHeavyThreads = [Math]::Min($Jobs, $rocmArchCount)
+        $hipOtherThreads = [Math]::Min($Jobs, [Math]::Min($rocmArchCount, 2))
+        $compileJobs += [PSCustomObject]@{
+            Label     = $hipHeavySource
+            FilePath  = $hip
+            Arguments = "$gpuCompileArgs --offload-jobs=$hipHeavyThreads `"$hipHeavySource`" -o `"$objDir/$(([IO.Path]::GetFileNameWithoutExtension($hipHeavySource))).cu.obj`""
+            Weight    = $hipHeavyThreads
+        }
+        foreach ($src in $gpuSources) {
+            if ($src -eq $hipHeavySource) { continue }
+            $objPath = "$objDir/$(([IO.Path]::GetFileNameWithoutExtension($src))).cu.obj"
+            $compileJobs += [PSCustomObject]@{
+                Label     = $src
+                FilePath  = $hip
+                Arguments = "$gpuCompileArgs --offload-jobs=$hipOtherThreads `"$src`" -o `"$objPath`""
+                Weight    = $hipOtherThreads
+            }
+        }
+        foreach ($src in $allCpp) {
+            $objPath = "$objDir/$(([IO.Path]::GetFileNameWithoutExtension($src))).obj"
+            $compileJobs += [PSCustomObject]@{
+                Label     = $src
+                FilePath  = $hostTool
+                Arguments = "$clBase /Fo`"$objPath`" `"$src`""
+                Weight    = 1
+            }
+        }
     }
+
+    $compileJobs += [PSCustomObject]@{
+        Label     = 'webui_resources.rc'
+        FilePath  = $rcTool
+        Arguments = "/nologo /Iinclude /I. /fo `"$webResObj`" `"src/server/webui_resources.rc`""
+        Weight    = 1
+    }
+
+    Write-Host "Building cMOSS ($Configuration, MSVC $MsvcVersion, Jobs=$Jobs, $toolchain) -> $binDir/cmoss.exe..."
+    Invoke-BuildJobs -JobsList $compileJobs -EnvMap $buildEnv -WorkingDirectory $root -MaxSlots $Jobs
+    $linkJob = [PSCustomObject]@{
+        Label     = 'link cmoss.exe'
+        FilePath  = $linkTool
+        Arguments = "/nologo /SUBSYSTEM:WINDOWS /ENTRY:mainCRTStartup /MANIFEST:NO /OUT:`"$binDir/cmoss.exe`" $coreObjArgs $serverObjArgs `"$entryObj`" $serverLibs"
+        Weight    = 1
+    }
+    Invoke-BuildJobs -JobsList @($linkJob) -EnvMap $buildEnv -WorkingDirectory $root -MaxSlots 1
     $binFull = (Resolve-Path -LiteralPath $binDir).Path
     $stagedItems = @('cmoss.exe')
     if ($Backend -eq 'ROCm') {
