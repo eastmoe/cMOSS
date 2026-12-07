@@ -10,6 +10,8 @@ IDR_WEB_LORA_PICKER_JS     RCDATA "web/js/lora_picker.js"
 IDR_WEB_METADATA_PARSER_JS RCDATA "web/js/metadata_parser.js"
 IDR_WEB_GLASS_PHYSICS_JS   RCDATA "web/js/glass_physics.js"
 IDR_WEB_FAVICON_SVG        RCDATA "web/favicon.svg"
+IDR_WEB_LAYOUT_COMPILER_JS RCDATA "web/js/layout_compiler.js"
+IDR_WEB_DESIGN_STUDIO_JS   RCDATA "web/js/design_studio.js"
 
 IDR_QWEN35_TOKENIZER       RCDATA "third_party/qwen35/tokenizer.json.xpress"
 IDR_QWEN35_LICENSE         RCDATA "third_party/qwen35/LICENSE.txt"

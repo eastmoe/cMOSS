@@ -9,6 +9,7 @@
 #include <cctype>
 #include <filesystem>
 #include <fstream>
+#include <mutex>
 #include <random>
 #include <sstream>
 #include <thread>
@@ -171,6 +172,28 @@ bool parse_generate_request(
     return true;
 }
 
+bool is_valid_design_id(const std::string& id) {
+    if (id.empty() || id.size() > 64) return false;
+    for (unsigned char c : id) {
+        const bool ok = (c >= 'A' && c <= 'Z') ||
+                        (c >= 'a' && c <= 'z') ||
+                        (c >= '0' && c <= '9') ||
+                        c == '_' || c == '-';
+        if (!ok) return false;
+    }
+    return true;
+}
+
+std::filesystem::path designs_root_dir(const ModelRegistry& registry) {
+    const std::string& out_dir = registry.config().output_dir;
+    return std::filesystem::path(std::u8string(out_dir.begin(), out_dir.end())) / "designs";
+}
+
+std::string path_to_utf8_str(const std::filesystem::path& p) {
+    const std::u8string u8 = p.u8string();
+    return std::string(u8.begin(), u8.end());
+}
+
 } // namespace
 
 struct HttpServer::Impl {
@@ -181,6 +204,7 @@ struct HttpServer::Impl {
     SystemControlCallbacks sys_ctrl;
     httplib::Server svr;
     std::thread async_thread;
+    std::mutex designs_mutex;
 
     Impl(ModelRegistry& r, GalleryStore& g, JobManager& j, EmbeddedAssets& a, SystemControlCallbacks sc)
         : registry(r), gallery(g), jobs(j), assets(a), sys_ctrl(std::move(sc)) {
@@ -444,6 +468,111 @@ struct HttpServer::Impl {
             }
             res.set_header("Cache-Control", "public, max-age=86400");
             res.set_content(bytes, "image/png");
+        });
+
+        svr.Get("/api/designs", [this](const httplib::Request&, httplib::Response& res) {
+            std::lock_guard<std::mutex> lock(designs_mutex);
+            nlohmann::json list = nlohmann::json::array();
+            std::error_code ec;
+            const std::filesystem::path dir = designs_root_dir(registry);
+            if (std::filesystem::exists(dir, ec) && std::filesystem::is_directory(dir, ec)) {
+                for (const auto& entry : std::filesystem::directory_iterator(dir, ec)) {
+                    if (ec || !entry.is_regular_file(ec)) continue;
+                    if (entry.path().extension() != ".json") continue;
+                    const std::string raw = read_file_bytes(path_to_utf8_str(entry.path()));
+                    if (raw.empty()) continue;
+                    try {
+                        auto parsed = nlohmann::json::parse(raw);
+                        if (parsed.is_object() && parsed.contains("id") && parsed["id"].is_string()) {
+                            list.push_back(std::move(parsed));
+                        }
+                    } catch (...) {
+                        // Skip corrupted design file
+                    }
+                }
+            }
+            std::sort(list.begin(), list.end(), [](const nlohmann::json& a, const nlohmann::json& b) {
+                const std::string ua = a.value("updated_at", std::string{});
+                const std::string ub = b.value("updated_at", std::string{});
+                return ua > ub;
+            });
+            res.set_content(nlohmann::json({{"designs", std::move(list)}}).dump(), "application/json; charset=utf-8");
+        });
+
+        svr.Put("/api/designs", [this](const httplib::Request& req, httplib::Response& res) {
+            nlohmann::json body;
+            try {
+                body = nlohmann::json::parse(req.body);
+            } catch (const std::exception& e) {
+                set_json_error(res, 400, "ParseError", std::string("Invalid JSON: ") + e.what());
+                return;
+            }
+            if (!body.is_object() || !body.contains("id") || !body["id"].is_string()) {
+                set_json_error(res, 400, "InvalidArgument", "Missing string design id");
+                return;
+            }
+            const std::string id = body["id"].get<std::string>();
+            if (!is_valid_design_id(id)) {
+                set_json_error(res, 400, "InvalidArgument", "Invalid design id format");
+                return;
+            }
+
+            std::lock_guard<std::mutex> lock(designs_mutex);
+            std::error_code ec;
+            const std::filesystem::path dir = designs_root_dir(registry);
+            std::filesystem::create_directories(dir, ec);
+            if (ec) {
+                set_json_error(res, 500, "IoError", "Failed to create designs directory");
+                return;
+            }
+
+            const std::filesystem::path dst = dir / (id + ".json");
+            const std::filesystem::path tmp = dir / (id + ".json.tmp");
+            const std::string serialized = body.dump(2);
+            {
+                std::ofstream ofs(tmp, std::ios::binary | std::ios::trunc);
+                if (!ofs) {
+                    set_json_error(res, 500, "IoError", "Failed to open temporary design file");
+                    return;
+                }
+                ofs.write(serialized.data(), static_cast<std::streamsize>(serialized.size()));
+                if (!ofs) {
+                    set_json_error(res, 500, "IoError", "Failed to write design file");
+                    return;
+                }
+            }
+            std::filesystem::rename(tmp, dst, ec);
+            if (ec) {
+                std::filesystem::remove(tmp, ec);
+                set_json_error(res, 500, "IoError", "Failed to save design file");
+                return;
+            }
+            res.set_content(nlohmann::json({{"saved", true}, {"design", body}}).dump(), "application/json; charset=utf-8");
+        });
+
+        svr.Delete("/api/designs", [this](const httplib::Request& req, httplib::Response& res) {
+            if (!req.has_param("id")) {
+                set_json_error(res, 400, "InvalidArgument", "Missing id query parameter");
+                return;
+            }
+            const std::string id = req.get_param_value("id");
+            if (!is_valid_design_id(id)) {
+                set_json_error(res, 400, "InvalidArgument", "Invalid design id format");
+                return;
+            }
+
+            std::lock_guard<std::mutex> lock(designs_mutex);
+            std::error_code ec;
+            const std::filesystem::path target = designs_root_dir(registry) / (id + ".json");
+            if (!std::filesystem::exists(target, ec) || !std::filesystem::is_regular_file(target, ec)) {
+                set_json_error(res, 404, "NotFound", "Design not found");
+                return;
+            }
+            if (!std::filesystem::remove(target, ec) || ec) {
+                set_json_error(res, 500, "IoError", "Failed to delete design file");
+                return;
+            }
+            res.set_content("{\"deleted\":true}", "application/json; charset=utf-8");
         });
     }
 };

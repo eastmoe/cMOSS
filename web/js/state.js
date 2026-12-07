@@ -51,10 +51,11 @@ export function saveAppearancePreferences() {
 }
 
 export const state = {
-  view: 'studio', // 'studio' | 'gallery' | 'loras'
+  view: 'studio', // 'studio' | 'design' | 'gallery' | 'loras'
   theme: readAppearancePreference('cmoss_theme', 'auto'), // 'auto' | 'light' | 'dark'
   material: readAppearancePreference('cmoss_material', 'clear'), // 'clear' | 'tinted'
   inspectorOpen: true,
+  designInspectorOpen: true,
 
   models: {
     dits: [],

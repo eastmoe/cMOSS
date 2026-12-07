@@ -75,6 +75,53 @@ export async function deleteGalleryItem(id) {
   return data;
 }
 
+export async function fetchDesigns() {
+  const res = await fetch('/api/designs');
+  if (!res.ok) {
+    const err = new Error(`加载设计列表失败 (${res.status})`);
+    err.status = res.status;
+    throw err;
+  }
+  return res.json();
+}
+
+export async function saveDesign(design) {
+  const res = await fetch('/api/designs', {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(design),
+  });
+  let data = {};
+  try {
+    data = await res.json();
+  } catch {
+    // Ignore non-JSON body
+  }
+  if (!res.ok) {
+    const err = new Error(data.message || `保存设计失败 (${res.status})`);
+    err.status = res.status;
+    throw err;
+  }
+  return data;
+}
+
+export async function deleteDesign(id) {
+  const params = new URLSearchParams({ id });
+  const res = await fetch(`/api/designs?${params.toString()}`, { method: 'DELETE' });
+  let data = {};
+  try {
+    data = await res.json();
+  } catch {
+    // Ignore non-JSON body
+  }
+  if (!res.ok) {
+    const err = new Error(data.message || `删除设计失败 (${res.status})`);
+    err.status = res.status;
+    throw err;
+  }
+  return data;
+}
+
 export function subscribeJobEvents(jobId, handlers) {
   const es = new EventSource(`/api/events?job_id=${encodeURIComponent(jobId)}`);
   const bind = (name, fn) => {

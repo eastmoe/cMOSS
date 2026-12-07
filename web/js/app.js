@@ -9,6 +9,13 @@ import {
   submitGeneration,
 } from './api.js';
 import { closeDetailModal, loadGalleryPage, openDetailModal } from './gallery.js';
+import {
+  closeDesignModals,
+  handleDesignInspectorToggle,
+  initDesignStudio,
+  isDesignEditorActive,
+  onDesignViewActivated,
+} from './design_studio.js';
 import { initGlassPhysics } from './glass_physics.js';
 import { renderActiveLoras, renderLoraLibrary } from './lora_picker.js';
 import { basenameOf, parsePngCmossMeta } from './metadata_parser.js';
@@ -56,9 +63,24 @@ function updateSegThumb() {
   thumb.style.transform = `translateX(${activeTab.offsetLeft - 4}px)`;
 }
 
+function syncInspectorToggleUI() {
+  const btn = document.getElementById('btn-inspector-toggle');
+  if (!btn) return;
+  if (state.view === 'studio') {
+    btn.classList.remove('is-hidden');
+    btn.classList.toggle('is-active', state.inspectorOpen);
+  } else if (state.view === 'design' && isDesignEditorActive()) {
+    btn.classList.remove('is-hidden');
+    btn.classList.toggle('is-active', state.designInspectorOpen);
+  } else {
+    btn.classList.add('is-hidden');
+  }
+}
+
 function switchView(viewName) {
   state.view = viewName;
   document.body.classList.toggle('view-is-studio', viewName === 'studio');
+  document.body.classList.toggle('view-is-design', viewName === 'design');
 
   document.querySelectorAll('.seg-tab').forEach((tab) => {
     const active = tab.dataset.view === viewName;
@@ -66,12 +88,15 @@ function switchView(viewName) {
     tab.setAttribute('aria-selected', active ? 'true' : 'false');
   });
   updateSegThumb();
+  syncInspectorToggleUI();
 
   document.querySelectorAll('.view-pane').forEach((pane) => {
     pane.classList.toggle('is-active', pane.id === `view-${viewName}`);
   });
 
-  if (viewName === 'gallery') {
+  if (viewName === 'design') {
+    onDesignViewActivated();
+  } else if (viewName === 'gallery') {
     loadGalleryPage(state.gallery.page, handleOpenGalleryDetail);
   } else if (viewName === 'loras') {
     renderLoraLibrary(handleLorasChanged);
@@ -658,10 +683,14 @@ function bindEvents() {
     showToast(state.material === 'clear' ? 'Liquid Glass · 通透模式 (Clear)' : 'Liquid Glass · 着色模式 (Tinted)');
   });
 
-  document.getElementById('btn-inspector-toggle').addEventListener('click', (ev) => {
+  document.getElementById('btn-inspector-toggle').addEventListener('click', () => {
+    if (state.view === 'design' && isDesignEditorActive()) {
+      handleDesignInspectorToggle();
+      return;
+    }
     state.inspectorOpen = !state.inspectorOpen;
     document.body.classList.toggle('inspector-collapsed', !state.inspectorOpen);
-    ev.currentTarget.classList.toggle('is-active', state.inspectorOpen);
+    syncInspectorToggleUI();
     setTimeout(() => {
       if (activeStageDims) layoutMediaFrame(activeStageDims.width, activeStageDims.height);
     }, 260);
@@ -832,6 +861,8 @@ function bindEvents() {
     activePromptTarget.targetEl.value = val;
     if (activePromptTarget.stateKey && activePromptTarget.stateKey in state.params) {
       state.params[activePromptTarget.stateKey] = val;
+    } else {
+      activePromptTarget.targetEl.dispatchEvent(new Event('input', { bubbles: true }));
     }
     updatePromptModalCount(val);
   };
@@ -1056,13 +1087,16 @@ function bindEvents() {
   // Keyboard shortcuts
   window.addEventListener('keydown', (e) => {
     if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
-      e.preventDefault();
-      closePromptModal();
-      handleGenerate();
+      if (state.view === 'studio') {
+        e.preventDefault();
+        closePromptModal();
+        handleGenerate();
+      }
     } else if (e.key === 'Escape') {
       closePromptModal();
       closeDetailModal();
       closeSettings();
+      closeDesignModals();
     }
   });
 
@@ -1106,7 +1140,29 @@ async function boot() {
   applyThemeAndMaterial();
   initGlassPhysics();
   bindEvents();
+  syncInspectorToggleUI();
   requestAnimationFrame(updateSegThumb);
+
+  initDesignStudio({
+    showToast,
+    syncInspectorToggleUI,
+    onImportToStudio: ({ compiledPrompt, width, height, designName }) => {
+      state.params.positive_prompt = compiledPrompt;
+      document.getElementById('txt-positive').value = compiledPrompt;
+      syncRatioAndMPFromWH(width, height);
+      if (!state.inspectorOpen) {
+        state.inspectorOpen = true;
+        document.body.classList.remove('inspector-collapsed');
+      }
+      switchView('studio');
+      const alignedW = state.params.width;
+      const alignedH = state.params.height;
+      const alignNote = (alignedW !== width || alignedH !== height)
+        ? `（已对齐至 ${alignedW}×${alignedH}）`
+        : `（${alignedW}×${alignedH}）`;
+      showToast(`已将「${designName}」导入创作页 ${alignNote}`, 3400);
+    },
+  });
 
   try {
     const data = await fetchModels(false);
