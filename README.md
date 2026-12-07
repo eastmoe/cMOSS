@@ -8,7 +8,11 @@ cMOSS 是一个专为 MOSS-Image 打造的本地文生图推理程序，内置�
 - **推理高效**：使用 C++ 和原生 GPU 内核，支持 NVIDIA CUDA 与 AMD ROCm。
 - **操作直观**：内置 WebUI，日常生成与调参比 ComfyUI 的节点连线更直观顺手。
 
-## 使用方法
+## 快速安装
+
+**下载安装包（`cMOSS-Setup-0.0.8.exe`）**：接前往本仓库的 [Releases](https://github.com/eastmoe/cMOSS/releases) 页面下载对应平台的安装包，运行即可安装使用。
+
+## 手动安装
 
 1. **下载主程序（`cmoss.exe`）**：直接前往本仓库的 [Releases](https://github.com/eastmoe/cMOSS/releases) 页面下载对应平台的压缩包（如 `cmoss-0.0.8-win-cu129.zip` 或 `cmoss-0.0.8-win-rocm102.zip`）。GPU 算子编入主程序，压缩包随附对应的运行时 DLL。安装兼容的显卡驱动后，解压即可使用。
 2. **下载模型文件**：文本编码器、扩散模型、VAE 这三类模型文件可直接前往 ModelScope 下载：<https://modelscope.cn/comfy-org/moss-image> ，也可以直接复用已经存在的comfyui的模型文件。
