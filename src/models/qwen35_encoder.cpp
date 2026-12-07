@@ -1,6 +1,7 @@
 #include "cmoss/models/qwen35_encoder.hpp"
 #include "cmoss/core/logger.hpp"
 #include "cmoss/core/profiler.hpp"
+#include "cmoss/ops/dit_ops.hpp"
 #include "cmoss/ops/qwen35_ops.hpp"
 
 #include <algorithm>
@@ -41,6 +42,30 @@ Status upload_chunked_to_gpu(
     return Status::Ok();
 }
 
+Result<void*> upload_tensor(
+    const SafetensorsReader& reader, const TensorDesc& desc, VramArena& arena,
+    PinnedStagingPool& staging, size_t& loaded_bytes, size_t& loaded_count, cudaStream_t stream) {
+    const size_t bytes = static_cast<size_t>(desc.byte_size);
+    auto dst = arena.allocate_persistent(bytes, 256);
+    if (!dst.ok()) return dst.status();
+    CMOSS_RETURN_IF_ERROR(upload_chunked_to_gpu(reader.tensor_data(desc), bytes, dst.value(), staging, stream));
+    loaded_bytes += bytes;
+    ++loaded_count;
+    return dst.value();
+}
+
+Result<ComfyQuantMeta> read_convrot_meta(const SafetensorsReader& reader, const std::string& prefix, int64_t width) {
+    const std::string name = prefix + ".comfy_quant";
+    auto bytes = reader.tensor_as_string(name);
+    if (!bytes.ok()) return bytes.status();
+    auto meta = parse_comfy_quant_json(bytes.value());
+    if (!meta.ok()) return Status::Error(meta.status().code(), name + ": " + meta.status().message());
+    if (!meta.value().convrot || meta.value().convrot_groupsize != 256 || width % 256 != 0) {
+        return Status::Error(ErrorCode::ParseError, "Expected 256-element ConvRot groups for " + prefix);
+    }
+    return meta;
+}
+
 Result<const void*> upload_as_f16(
     const SafetensorsReader& reader,
     const std::string& name,
@@ -63,20 +88,15 @@ Result<const void*> upload_as_f16(
         return Status::Error(ErrorCode::ParseError, "Expected F16/BF16 for '" + name + "', got " + dtype_name(desc->dtype));
     }
 
-    const size_t bytes = static_cast<size_t>(desc->byte_size);
-    auto dst_res = arena.allocate_persistent(bytes, 256);
+    auto dst_res = upload_tensor(reader, *desc, arena, staging, loaded_bytes, loaded_count, stream);
     if (!dst_res.ok()) return dst_res.status();
-    void* dst = dst_res.value();
-
-    CMOSS_RETURN_IF_ERROR(upload_chunked_to_gpu(reader.tensor_data(*desc), bytes, dst, staging, stream));
     if (desc->dtype == DType::BF16) {
-        CMOSS_RETURN_IF_ERROR(cuda_ops::bf16_to_f16_scaled(dst, dst, 1.0f, static_cast<size_t>(desc->numel()), stream));
+        void* dst = dst_res.value();
+        CMOSS_RETURN_IF_ERROR(cuda_ops::bf16_to_f16_scaled(
+            dst, dst, 1.0f, static_cast<size_t>(desc->numel()), stream));
         CMOSS_CHECK_CUDA(cudaStreamSynchronize(stream));
     }
-
-    loaded_bytes += bytes;
-    ++loaded_count;
-    return static_cast<const void*>(dst);
+    return static_cast<const void*>(dst_res.value());
 }
 
 Result<const float*> upload_as_f32(
@@ -143,19 +163,31 @@ Status Qwen35Encoder::load(
     encoder_id_ = model_revision.empty() ? reader.path() + ":" + std::to_string(reader.file_size()) : model_revision;
     loaded_vram_bytes_ = 0;
     loaded_tensor_count_ = 0;
+    max_unpacked_weight_elems_ = 0;
+    embed_tokens_host_ = nullptr;
+    embed_scales_host_ = nullptr;
 
     // Keep embed_tokens on host mmap; gather only the L prompt rows per encode call.
-    const TensorDesc* emb = reader.find("model.language_model.embed_tokens.weight");
+    const std::string embedding_prefix = "model.language_model.embed_tokens";
+    const TensorDesc* emb = reader.find(embedding_prefix + ".weight");
     if (!emb) {
         return Status::Error(ErrorCode::InvalidArgument, "Missing model.language_model.embed_tokens.weight");
     }
     if (emb->shape != std::vector<int64_t>{cfg_.vocab_size, cfg_.hidden_size}) {
         return Status::Error(ErrorCode::ParseError, "Unexpected embed_tokens shape: " + emb->shape_str());
     }
-    if (emb->dtype != DType::F16) {
-        return Status::Error(ErrorCode::ParseError, "Expected F16 embed_tokens.weight");
+    if (emb->dtype == DType::I8) {
+        auto meta = read_convrot_meta(reader, embedding_prefix, cfg_.hidden_size);
+        if (!meta.ok()) return meta.status();
+        const auto* scale = reader.find(embedding_prefix + ".weight_scale");
+        if (meta.value().format != "int8_tensorwise" || !scale || scale->dtype != DType::F32 ||
+            scale->shape != std::vector<int64_t>{cfg_.vocab_size, 1}) {
+            return Status::Error(ErrorCode::ParseError, "Invalid INT8 ConvRot embedding format or scales");
+        }
+        embed_scales_host_ = reader.tensor_data(*scale);
+    } else if (emb->dtype != DType::F16 && emb->dtype != DType::BF16) {
+        return Status::Error(ErrorCode::ParseError, "Unsupported embed_tokens.weight dtype");
     }
-    embed_tokens_host_ = reader.tensor_data(*emb);
     embed_tokens_dtype_ = emb->dtype;
 
     {
@@ -194,26 +226,67 @@ Status Qwen35Encoder::load(
             out = r.value();
             return Status::Ok();
         };
+        auto load_linear = [&](const std::string& suffix, int64_t n, int64_t k, LinearWeight& out) -> Status {
+            const std::string prefix = p + suffix;
+            const auto* weight = reader.find(prefix + ".weight");
+            if (!weight || weight->dtype != DType::I8) {
+                return load16(suffix + ".weight", {n, k}, out.data);
+            }
+
+            auto meta = read_convrot_meta(reader, prefix, k);
+            if (!meta.ok()) return meta.status();
+            const bool w4a8 = meta.value().format == "asym_w4a8_int8";
+            if ((!w4a8 && meta.value().format != "int8_tensorwise") ||
+                (w4a8 && meta.value().group_size != 16) ||
+                weight->shape != std::vector<int64_t>{n, w4a8 ? k / 2 : k}) {
+                return Status::Error(ErrorCode::ParseError, "Unsupported quantized weight layout for " + prefix);
+            }
+            auto load_aux = [&](const char* field, DType dtype, const std::vector<int64_t>& shape) -> Result<void*> {
+                const std::string name = prefix + field;
+                const auto* t = reader.find(name);
+                if (!t || t->dtype != dtype || t->shape != shape) {
+                    return Status::Error(ErrorCode::ParseError, "Missing or invalid quantization tensor " + name);
+                }
+                return upload_tensor(reader, *t, arena, staging, loaded_vram_bytes_, loaded_tensor_count_, stream);
+            };
+            auto channel = w4a8 ? load_aux(".weight_s_channel", DType::F32, {n})
+                                : load_aux(".weight_scale", DType::F32, {n, 1});
+            if (!channel.ok()) return channel.status();
+            out.channel_scale = static_cast<const float*>(channel.value());
+            if (w4a8) {
+                auto group = load_aux(".weight_s_rel", DType::F8_E4M3, {n, k / 16});
+                if (!group.ok()) return group.status();
+                auto codebook = load_aux(".weight_codebook", DType::F32, {16});
+                if (!codebook.ok()) return codebook.status();
+                out.group_scale = static_cast<const uint8_t*>(group.value());
+                out.codebook = static_cast<const float*>(codebook.value());
+            }
+            auto data = upload_tensor(reader, *weight, arena, staging, loaded_vram_bytes_, loaded_tensor_count_, stream);
+            if (!data.ok()) return data.status();
+            out.data = data.value();
+            max_unpacked_weight_elems_ = std::max(max_unpacked_weight_elems_, static_cast<size_t>(n * k));
+            return Status::Ok();
+        };
 
         CMOSS_RETURN_IF_ERROR(load16("input_layernorm.weight", {H}, lw.input_layernorm));
         CMOSS_RETURN_IF_ERROR(load16("post_attention_layernorm.weight", {H}, lw.post_attention_layernorm));
-        CMOSS_RETURN_IF_ERROR(load16("mlp.gate_proj.weight", {I, H}, lw.mlp_gate));
-        CMOSS_RETURN_IF_ERROR(load16("mlp.up_proj.weight", {I, H}, lw.mlp_up));
-        CMOSS_RETURN_IF_ERROR(load16("mlp.down_proj.weight", {H, I}, lw.mlp_down));
+        CMOSS_RETURN_IF_ERROR(load_linear("mlp.gate_proj", I, H, lw.mlp_gate));
+        CMOSS_RETURN_IF_ERROR(load_linear("mlp.up_proj", I, H, lw.mlp_up));
+        CMOSS_RETURN_IF_ERROR(load_linear("mlp.down_proj", H, I, lw.mlp_down));
 
         if (lw.is_full_attention) {
-            CMOSS_RETURN_IF_ERROR(load16("self_attn.q_proj.weight", {q_inner * 2, H}, lw.self_attn.q_proj));
-            CMOSS_RETURN_IF_ERROR(load16("self_attn.k_proj.weight", {kv_dim, H}, lw.self_attn.k_proj));
-            CMOSS_RETURN_IF_ERROR(load16("self_attn.v_proj.weight", {kv_dim, H}, lw.self_attn.v_proj));
-            CMOSS_RETURN_IF_ERROR(load16("self_attn.o_proj.weight", {H, q_inner}, lw.self_attn.o_proj));
+            CMOSS_RETURN_IF_ERROR(load_linear("self_attn.q_proj", q_inner * 2, H, lw.self_attn.q_proj));
+            CMOSS_RETURN_IF_ERROR(load_linear("self_attn.k_proj", kv_dim, H, lw.self_attn.k_proj));
+            CMOSS_RETURN_IF_ERROR(load_linear("self_attn.v_proj", kv_dim, H, lw.self_attn.v_proj));
+            CMOSS_RETURN_IF_ERROR(load_linear("self_attn.o_proj", H, q_inner, lw.self_attn.o_proj));
             CMOSS_RETURN_IF_ERROR(load16("self_attn.q_norm.weight", {cfg_.head_dim}, lw.self_attn.q_norm));
             CMOSS_RETURN_IF_ERROR(load16("self_attn.k_norm.weight", {cfg_.head_dim}, lw.self_attn.k_norm));
         } else {
-            CMOSS_RETURN_IF_ERROR(load16("linear_attn.in_proj_qkv.weight", {conv_dim, H}, lw.linear_attn.in_proj_qkv));
-            CMOSS_RETURN_IF_ERROR(load16("linear_attn.in_proj_z.weight", {value_dim, H}, lw.linear_attn.in_proj_z));
-            CMOSS_RETURN_IF_ERROR(load16("linear_attn.in_proj_a.weight", {cfg_.linear_num_value_heads, H}, lw.linear_attn.in_proj_a));
-            CMOSS_RETURN_IF_ERROR(load16("linear_attn.in_proj_b.weight", {cfg_.linear_num_value_heads, H}, lw.linear_attn.in_proj_b));
-            CMOSS_RETURN_IF_ERROR(load16("linear_attn.out_proj.weight", {H, value_dim}, lw.linear_attn.out_proj));
+            CMOSS_RETURN_IF_ERROR(load_linear("linear_attn.in_proj_qkv", conv_dim, H, lw.linear_attn.in_proj_qkv));
+            CMOSS_RETURN_IF_ERROR(load_linear("linear_attn.in_proj_z", value_dim, H, lw.linear_attn.in_proj_z));
+            CMOSS_RETURN_IF_ERROR(load_linear("linear_attn.in_proj_a", cfg_.linear_num_value_heads, H, lw.linear_attn.in_proj_a));
+            CMOSS_RETURN_IF_ERROR(load_linear("linear_attn.in_proj_b", cfg_.linear_num_value_heads, H, lw.linear_attn.in_proj_b));
+            CMOSS_RETURN_IF_ERROR(load_linear("linear_attn.out_proj", H, value_dim, lw.linear_attn.out_proj));
             CMOSS_RETURN_IF_ERROR(load16("linear_attn.conv1d.weight", {conv_dim, 1, cfg_.conv_kernel_size}, lw.linear_attn.conv1d));
             CMOSS_RETURN_IF_ERROR(load16("linear_attn.dt_bias", {cfg_.linear_num_value_heads}, lw.linear_attn.dt_bias));
             CMOSS_RETURN_IF_ERROR(load32("linear_attn.A_log", {cfg_.linear_num_value_heads}, lw.linear_attn.a_log));
@@ -221,6 +294,7 @@ Status Qwen35Encoder::load(
         }
     }
 
+    embed_tokens_host_ = reader.tensor_data(*emb);
     CMOSS_LOG_INFO("Qwen35Encoder loaded ", loaded_tensor_count_, " tensors (",
                    loaded_vram_bytes_ / (1024.0 * 1024.0 * 1024.0), " GiB VRAM) in ",
                    timer.elapsed_ms(), " ms (skipped lm_head/mtp/visual)");
@@ -318,10 +392,45 @@ Status Qwen35Encoder::encode_tokens(
     float* mlp_up_f32 = mlp_up_r.value();
     void* mlp_act_f16 = mlp_act_f16_r.value();
 
+    void* unpacked_weight = nullptr;
+    void* quant_act_f16 = nullptr;
+    float* quant_row_scales = nullptr;
+    if (max_unpacked_weight_elems_ != 0) {
+        auto weight = alloc_f16(max_unpacked_weight_elems_);
+        if (!weight.ok()) return weight.status();
+        unpacked_weight = weight.value();
+        auto act = alloc_f16(L * std::max(H, I));
+        if (!act.ok()) return act.status();
+        quant_act_f16 = act.value();
+        auto scales = alloc_f32(L);
+        if (!scales.ok()) return scales.status();
+        quant_row_scales = scales.value();
+    }
+
+    auto linear = [&](const void* x, const LinearWeight& w, float* y, int64_t n, int64_t k) -> Status {
+        if (!w.channel_scale) {
+            return gemm_.linear_f16_to_f32(x, w.data, y, L, n, k, stream);
+        }
+
+        CMOSS_RETURN_IF_ERROR(cuda_ops::qwen35_quantize_convrot_activation(
+            x, quant_act_f16, quant_row_scales, L, k, stream));
+        if (w.group_scale) {
+            CMOSS_RETURN_IF_ERROR(cuda_ops::qwen35_unpack_w4a8(
+                static_cast<const uint8_t*>(w.data), w.group_scale, w.codebook, unpacked_weight, n * k, stream));
+        } else {
+            CMOSS_RETURN_IF_ERROR(cuda_ops::dequant_i8_to_f16_raw(
+                static_cast<const int8_t*>(w.data), unpacked_weight, n * k, stream));
+        }
+        CMOSS_RETURN_IF_ERROR(gemm_.linear_f16_to_f32(quant_act_f16, unpacked_weight, y, L, n, k, stream));
+        return cuda_ops::scale_rows_cols_f32(y, quant_row_scales, w.channel_scale, L, n, stream);
+    };
+
     // Gather embedding rows from host mmap into pinned staging -> GPU
-    const size_t row_bytes = static_cast<size_t>(H) * 2ULL;
+    const size_t row_bytes = static_cast<size_t>(H) * dtype_bits(embed_tokens_dtype_) / 8;
+    const size_t token_bytes = static_cast<size_t>(L) * row_bytes;
+    const size_t scale_bytes = embed_scales_host_ ? static_cast<size_t>(L) * sizeof(float) : 0;
     staging.reset();
-    auto emb_stg = staging.acquire(static_cast<size_t>(L) * row_bytes, 256);
+    auto emb_stg = staging.acquire(token_bytes + scale_bytes, 256);
     if (!emb_stg.ok()) return emb_stg.status();
     auto* dst_host = static_cast<uint8_t*>(emb_stg.value());
     for (int64_t t = 0; t < L; ++t) {
@@ -329,9 +438,21 @@ Status Qwen35Encoder::encode_tokens(
         std::memcpy(dst_host + static_cast<size_t>(t) * row_bytes,
                     embed_tokens_host_ + row_idx * row_bytes,
                     row_bytes);
+        if (embed_scales_host_) {
+            std::memcpy(dst_host + token_bytes + static_cast<size_t>(t) * sizeof(float),
+                        embed_scales_host_ + row_idx * sizeof(float), sizeof(float));
+        }
     }
-    CMOSS_CHECK_CUDA(cudaMemcpyAsync(norm_f16, dst_host, static_cast<size_t>(L) * row_bytes, cudaMemcpyHostToDevice, stream));
-    CMOSS_RETURN_IF_ERROR(cuda_ops::f16_to_f32(norm_f16, x_f32, static_cast<size_t>(L * H), stream));
+    CMOSS_CHECK_CUDA(cudaMemcpyAsync(norm_f16, dst_host, token_bytes + scale_bytes, cudaMemcpyHostToDevice, stream));
+    if (embed_scales_host_) {
+        const auto* rows = static_cast<const int8_t*>(norm_f16);
+        const auto* scales = reinterpret_cast<const float*>(rows + token_bytes);
+        CMOSS_RETURN_IF_ERROR(cuda_ops::qwen35_dequantize_convrot_embeddings(rows, scales, x_f32, L, H, stream));
+    } else if (embed_tokens_dtype_ == DType::BF16) {
+        CMOSS_RETURN_IF_ERROR(cuda_ops::bf16_to_f32(norm_f16, x_f32, static_cast<size_t>(L * H), stream));
+    } else {
+        CMOSS_RETURN_IF_ERROR(cuda_ops::f16_to_f32(norm_f16, x_f32, static_cast<size_t>(L * H), stream));
+    }
 
     for (int layer_idx = 0; layer_idx < cfg_.num_hidden_layers; ++layer_idx) {
         const LayerWeights& lw = layers_[static_cast<size_t>(layer_idx)];
@@ -340,12 +461,9 @@ Status Qwen35Encoder::encode_tokens(
             x_f32, lw.input_layernorm, norm_f16, row_scales, L, H, cfg_.rms_norm_eps, true, stream));
 
         if (lw.is_full_attention) {
-            CMOSS_RETURN_IF_ERROR(gemm_.linear_f16_to_f32(
-                norm_f16, lw.self_attn.q_proj, proj_qkv_f32, L, H * 2, H, stream));
-            CMOSS_RETURN_IF_ERROR(gemm_.linear_f16_to_f32(
-                norm_f16, lw.self_attn.k_proj, k_buf_f32, L, kv_dim, H, stream));
-            CMOSS_RETURN_IF_ERROR(gemm_.linear_f16_to_f32(
-                norm_f16, lw.self_attn.v_proj, v_buf_f32, L, kv_dim, H, stream));
+            CMOSS_RETURN_IF_ERROR(linear(norm_f16, lw.self_attn.q_proj, proj_qkv_f32, H * 2, H));
+            CMOSS_RETURN_IF_ERROR(linear(norm_f16, lw.self_attn.k_proj, k_buf_f32, kv_dim, H));
+            CMOSS_RETURN_IF_ERROR(linear(norm_f16, lw.self_attn.v_proj, v_buf_f32, kv_dim, H));
 
             CMOSS_RETURN_IF_ERROR(cuda_ops::rescale_rows_f32(proj_qkv_f32, row_scales, L, H * 2, stream));
             CMOSS_RETURN_IF_ERROR(cuda_ops::rescale_rows_f32(k_buf_f32, row_scales, L, kv_dim, stream));
@@ -363,18 +481,13 @@ Status Qwen35Encoder::encode_tokens(
 
             CMOSS_RETURN_IF_ERROR(cuda_ops::f32_to_f16_row_scaled(attn_tmp_f32, proj_in_f16, row_scales2, L, H, stream));
 
-            CMOSS_RETURN_IF_ERROR(gemm_.linear_f16_to_f32(
-                proj_in_f16, lw.self_attn.o_proj, proj_out_f32, L, H, H, stream));
+            CMOSS_RETURN_IF_ERROR(linear(proj_in_f16, lw.self_attn.o_proj, proj_out_f32, H, H));
             CMOSS_RETURN_IF_ERROR(cuda_ops::residual_add_scaled_f32(x_f32, proj_out_f32, row_scales2, L, H, stream));
         } else {
-            CMOSS_RETURN_IF_ERROR(gemm_.linear_f16_to_f32(
-                norm_f16, lw.linear_attn.in_proj_qkv, proj_qkv_f32, L, conv_dim, H, stream));
-            CMOSS_RETURN_IF_ERROR(gemm_.linear_f16_to_f32(
-                norm_f16, lw.linear_attn.in_proj_z, z_or_gate_f32, L, H, H, stream));
-            CMOSS_RETURN_IF_ERROR(gemm_.linear_f16_to_f32(
-                norm_f16, lw.linear_attn.in_proj_a, a_f32, L, n_v_heads, H, stream));
-            CMOSS_RETURN_IF_ERROR(gemm_.linear_f16_to_f32(
-                norm_f16, lw.linear_attn.in_proj_b, b_f32, L, n_v_heads, H, stream));
+            CMOSS_RETURN_IF_ERROR(linear(norm_f16, lw.linear_attn.in_proj_qkv, proj_qkv_f32, conv_dim, H));
+            CMOSS_RETURN_IF_ERROR(linear(norm_f16, lw.linear_attn.in_proj_z, z_or_gate_f32, H, H));
+            CMOSS_RETURN_IF_ERROR(linear(norm_f16, lw.linear_attn.in_proj_a, a_f32, n_v_heads, H));
+            CMOSS_RETURN_IF_ERROR(linear(norm_f16, lw.linear_attn.in_proj_b, b_f32, n_v_heads, H));
 
             CMOSS_RETURN_IF_ERROR(cuda_ops::rescale_rows_f32(proj_qkv_f32, row_scales, L, conv_dim, stream));
             CMOSS_RETURN_IF_ERROR(cuda_ops::rescale_rows_f32(z_or_gate_f32, row_scales, L, H, stream));
@@ -399,22 +512,18 @@ Status Qwen35Encoder::encode_tokens(
 
             CMOSS_RETURN_IF_ERROR(cuda_ops::f32_to_f16_row_scaled(attn_tmp2_f32, proj_in_f16, row_scales2, L, H, stream));
 
-            CMOSS_RETURN_IF_ERROR(gemm_.linear_f16_to_f32(
-                proj_in_f16, lw.linear_attn.out_proj, proj_out_f32, L, H, H, stream));
+            CMOSS_RETURN_IF_ERROR(linear(proj_in_f16, lw.linear_attn.out_proj, proj_out_f32, H, H));
             CMOSS_RETURN_IF_ERROR(cuda_ops::residual_add_scaled_f32(x_f32, proj_out_f32, row_scales2, L, H, stream));
         }
 
         // MLP (SwiGLU)
         CMOSS_RETURN_IF_ERROR(cuda_ops::rmsnorm_f32_to_f16_scaled(
             x_f32, lw.post_attention_layernorm, norm_f16, row_scales, L, H, cfg_.rms_norm_eps, true, stream));
-        CMOSS_RETURN_IF_ERROR(gemm_.linear_f16_to_f32(
-            norm_f16, lw.mlp_gate, mlp_gate_f32, L, I, H, stream));
-        CMOSS_RETURN_IF_ERROR(gemm_.linear_f16_to_f32(
-            norm_f16, lw.mlp_up, mlp_up_f32, L, I, H, stream));
+        CMOSS_RETURN_IF_ERROR(linear(norm_f16, lw.mlp_gate, mlp_gate_f32, I, H));
+        CMOSS_RETURN_IF_ERROR(linear(norm_f16, lw.mlp_up, mlp_up_f32, I, H));
         CMOSS_RETURN_IF_ERROR(cuda_ops::swiglu_f32_to_f16_scaled(
             mlp_gate_f32, mlp_up_f32, row_scales, mlp_act_f16, row_scales2, L, I, stream));
-        CMOSS_RETURN_IF_ERROR(gemm_.linear_f16_to_f32(
-            mlp_act_f16, lw.mlp_down, proj_out_f32, L, H, I, stream));
+        CMOSS_RETURN_IF_ERROR(linear(mlp_act_f16, lw.mlp_down, proj_out_f32, H, I));
         CMOSS_RETURN_IF_ERROR(cuda_ops::residual_add_scaled_f32(x_f32, proj_out_f32, row_scales2, L, H, stream));
     }
 

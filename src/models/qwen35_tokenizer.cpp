@@ -1,4 +1,8 @@
 #include "cmoss/models/qwen35_tokenizer.hpp"
+#include "cmoss/server/resource_ids.hpp"
+
+#include <windows.h>
+#include <compressapi.h>
 
 #include <icu.h>
 #include <nlohmann/json.hpp>
@@ -10,6 +14,32 @@
 namespace cmoss {
 
 namespace {
+
+Result<std::string> load_builtin_tokenizer_json() {
+    const HMODULE module = GetModuleHandleW(nullptr);
+    const HRSRC resource = FindResourceW(module, MAKEINTRESOURCEW(IDR_QWEN35_TOKENIZER), MAKEINTRESOURCEW(10));
+    if (!resource) return Status::Error(ErrorCode::InternalError, "Missing built-in Qwen3.5 tokenizer resource");
+    const DWORD compressed_size = SizeofResource(module, resource);
+    const HGLOBAL loaded = LoadResource(module, resource);
+    const void* compressed = loaded ? LockResource(loaded) : nullptr;
+    if (!compressed || !compressed_size) {
+        return Status::Error(ErrorCode::InternalError, "Could not read the built-in Qwen3.5 tokenizer resource");
+    }
+
+    DECOMPRESSOR_HANDLE decompressor = nullptr;
+    if (!CreateDecompressor(COMPRESS_ALGORITHM_XPRESS_HUFF, nullptr, &decompressor)) {
+        return Status::Error(ErrorCode::InternalError, "Could not initialize Qwen3.5 tokenizer decompression");
+    }
+    // Original byte size of the pinned upstream tokenizer.json.
+    std::string json(12807982, '\0');
+    SIZE_T decompressed_size = 0;
+    const BOOL ok = Decompress(decompressor, compressed, compressed_size, json.data(), json.size(), &decompressed_size);
+    CloseDecompressor(decompressor);
+    if (!ok || decompressed_size != json.size()) {
+        return Status::Error(ErrorCode::InternalError, "Could not decompress the built-in Qwen3.5 tokenizer");
+    }
+    return json;
+}
 
 constexpr const char* kDefaultQwen35Pattern =
     R"((?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+|\p{N}| ?[^\p{White_Space}\p{L}\p{M}\p{N}]+[\r\n]*|\p{White_Space}*[\r\n]+|\p{White_Space}+(?!\P{White_Space})|\p{White_Space}+)";
@@ -134,12 +164,15 @@ Result<Qwen35Tokenizer> Qwen35Tokenizer::load_from_safetensors(
     const SafetensorsReader& reader,
     const std::string& meta_key) {
     const std::string* json_str = reader.get_metadata(meta_key);
-    if (!json_str) {
-        return Status::Error(
-            ErrorCode::InvalidArgument,
-            "Metadata key '" + meta_key + "' not found in " + reader.path());
+    if (json_str) return load_from_json_string(*json_str);
+    if (meta_key == kMetadataKey) {
+        auto builtin = load_builtin_tokenizer_json();
+        if (!builtin.ok()) return builtin.status();
+        return load_from_json_string(builtin.value());
     }
-    return load_from_json_string(*json_str);
+    return Status::Error(
+        ErrorCode::InvalidArgument,
+        "Metadata key '" + meta_key + "' not found in " + reader.path());
 }
 
 Result<Qwen35Tokenizer> Qwen35Tokenizer::load_from_json_string(std::string_view json_str) {

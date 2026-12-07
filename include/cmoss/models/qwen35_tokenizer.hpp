@@ -16,10 +16,11 @@ class Qwen35Tokenizer {
 public:
     Qwen35Tokenizer() = default;
 
+    static constexpr const char* kMetadataKey = "qwen35_9b_tokenizer_json";
     static Result<Qwen35Tokenizer> load_from_json_string(std::string_view json_str);
     static Result<Qwen35Tokenizer> load_from_safetensors(
         const SafetensorsReader& reader,
-        const std::string& meta_key = "qwen35_9b_tokenizer_json");
+        const std::string& meta_key = kMetadataKey);
 
     std::string apply_moss_template(std::string_view text) const;
 

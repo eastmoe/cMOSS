@@ -72,12 +72,19 @@ public:
     const std::string& encoder_id() const { return encoder_id_; }
 
 private:
+    struct LinearWeight {
+        const void* data = nullptr;
+        const float* channel_scale = nullptr;   // Present for ConvRot INT8 and W4A8.
+        const uint8_t* group_scale = nullptr;   // E4M3FN, one per 16 weights for W4A8.
+        const float* codebook = nullptr;
+    };
+
     struct DeltaNetWeights {
-        const void* in_proj_qkv = nullptr; // [8192, 4096] F16
-        const void* in_proj_z = nullptr;   // [4096, 4096] F16
-        const void* in_proj_a = nullptr;   // [32, 4096] F16
-        const void* in_proj_b = nullptr;   // [32, 4096] F16
-        const void* out_proj = nullptr;    // [4096, 4096] F16
+        LinearWeight in_proj_qkv;
+        LinearWeight in_proj_z;
+        LinearWeight in_proj_a;
+        LinearWeight in_proj_b;
+        LinearWeight out_proj;
         const void* conv1d = nullptr;      // [8192, 1, 4] F16
         const void* dt_bias = nullptr;     // [32] F16
         const float* a_log = nullptr;      // [32] F32
@@ -85,10 +92,10 @@ private:
     };
 
     struct FullAttnWeights {
-        const void* q_proj = nullptr;      // [8192, 4096] F16
-        const void* k_proj = nullptr;      // [1024, 4096] F16
-        const void* v_proj = nullptr;      // [1024, 4096] F16
-        const void* o_proj = nullptr;      // [4096, 4096] F16
+        LinearWeight q_proj;
+        LinearWeight k_proj;
+        LinearWeight v_proj;
+        LinearWeight o_proj;
         const void* q_norm = nullptr;      // [256] F16
         const void* k_norm = nullptr;      // [256] F16
     };
@@ -97,9 +104,9 @@ private:
         bool is_full_attention = false;
         const void* input_layernorm = nullptr;          // [4096] F16
         const void* post_attention_layernorm = nullptr; // [4096] F16
-        const void* mlp_gate = nullptr;                 // [12288, 4096] F16
-        const void* mlp_up = nullptr;                   // [12288, 4096] F16
-        const void* mlp_down = nullptr;                 // [4096, 12288] F16
+        LinearWeight mlp_gate;
+        LinearWeight mlp_up;
+        LinearWeight mlp_down;
         DeltaNetWeights linear_attn;
         FullAttnWeights self_attn;
     };
@@ -109,10 +116,12 @@ private:
     std::string encoder_id_;
 
     const uint8_t* embed_tokens_host_ = nullptr;
+    const uint8_t* embed_scales_host_ = nullptr;
     DType embed_tokens_dtype_ = DType::F16;
     const void* final_norm_ = nullptr;
 
     std::vector<LayerWeights> layers_;
+    size_t max_unpacked_weight_elems_ = 0;
     size_t loaded_vram_bytes_ = 0;
     size_t loaded_tensor_count_ = 0;
 };

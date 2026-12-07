@@ -1,4 +1,5 @@
 #include "cmoss/ops/dit_ops.hpp"
+#include "cmoss/ops/qwen35_ops.hpp"
 #include "dit_math.cuh"
 
 #include "cmoss/core/gpu_fp16.hpp"
@@ -64,6 +65,85 @@ __device__ __forceinline__ void convrot256(float (&v)[8]) {
         v[i + 2] = b;
         v[i] = a;
     }
+}
+
+__global__ void quantize_convrot_activation_kernel(
+    const __half* x, __half* q, float* row_scales, int cols) {
+    __shared__ float reduction[8];
+    const size_t row = blockIdx.x;
+    const int lane = threadIdx.x & 31;
+    const int warp = threadIdx.x >> 5;
+    const int groups = cols / 256;
+    x += row * cols;
+    q += row * cols;
+
+    // A warp handles up to six 256-element groups (Qwen's largest input is 12288).
+    float rotated[6][8];
+    float max_abs = 0.0f;
+    #pragma unroll
+    for (int slot = 0; slot < 6; ++slot) {
+        const int group = warp + slot * 8;
+        if (group >= groups) break;
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            rotated[slot][i] = __half2float(x[group * 256 + i * 32 + lane]);
+        }
+        convrot256(rotated[slot]);
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            max_abs = fmaxf(max_abs, fabsf(rotated[slot][i]));
+        }
+    }
+
+    const float scale = fmaxf(block_reduce_max_256(max_abs, reduction) / 127.0f, 1e-30f);
+    if (threadIdx.x == 0) row_scales[row] = scale;
+
+    #pragma unroll
+    for (int slot = 0; slot < 6; ++slot) {
+        const int group = warp + slot * 8;
+        if (group >= groups) break;
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const float v = nearbyintf(rotated[slot][i] / scale);
+            q[group * 256 + i * 32 + lane] = __float2half(fminf(127.0f, fmaxf(-127.0f, v)));
+        }
+    }
+}
+
+__device__ __forceinline__ float e4m3fn_to_f32(uint8_t bits) {
+    const int exponent = (bits >> 3) & 15;
+    const int mantissa = bits & 7;
+    if (exponent == 15 && mantissa == 7) return __uint_as_float(0x7fc00000u);
+    const float v = exponent == 0 ? mantissa * (1.0f / 512.0f)
+        : __uint_as_float(static_cast<unsigned>((exponent + 120) << 23 | mantissa << 20));
+    return (bits & 0x80) ? -v : v;
+}
+
+__global__ void unpack_w4a8_kernel(
+    const uint8_t* packed, const uint8_t* group_scales, const float* codebook,
+    __half* q, size_t packed_bytes) {
+    const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i >= packed_bytes) return;
+    const uint8_t codes = packed[i];
+    const float scale = e4m3fn_to_f32(group_scales[i / 8]); // 16 weights per scale
+    const float lo = nearbyintf(codebook[codes & 15] * scale);
+    const float hi = nearbyintf(codebook[codes >> 4] * scale);
+    q[2 * i] = __float2half(fminf(127.0f, fmaxf(-127.0f, lo)));
+    q[2 * i + 1] = __float2half(fminf(127.0f, fmaxf(-127.0f, hi)));
+}
+
+__global__ void dequantize_convrot_embeddings_kernel(
+    const int8_t* rows_i8, const float* scales, float* out, int64_t groups, int groups_per_row) {
+    const int64_t group = static_cast<int64_t>(blockIdx.x) * 8 + (threadIdx.x >> 5);
+    if (group >= groups) return;
+    const int64_t base = group * 256 + (threadIdx.x & 31);
+    const float scale = scales[group / groups_per_row];
+    float v[8];
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) v[i] = static_cast<float>(rows_i8[base + i * 32]);
+    convrot256(v); // The regular normalized Hadamard transform is its own inverse.
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) out[base + i * 32] = v[i] * scale;
 }
 
 template<bool FuseSiTU>
@@ -180,6 +260,42 @@ __global__ void dit_linear_epilogue(
 }
 
 } // namespace
+
+Status qwen35_quantize_convrot_activation(
+    const void* x_f16, void* q_f16, float* row_scales,
+    int64_t rows, int64_t cols, cudaStream_t stream) {
+    if (rows <= 0 || cols <= 0) return Status::Ok();
+    if (cols % 256 != 0 || cols > 12288) {
+        return Status::Error(ErrorCode::InvalidArgument, "Unsupported Qwen3.5 ConvRot activation width");
+    }
+    quantize_convrot_activation_kernel<<<static_cast<unsigned>(rows), 256, 0, stream>>>(
+        static_cast<const __half*>(x_f16), static_cast<__half*>(q_f16), row_scales, static_cast<int>(cols));
+    CMOSS_CHECK_CUDA(cudaGetLastError());
+    return Status::Ok();
+}
+
+Status qwen35_unpack_w4a8(
+    const uint8_t* packed, const uint8_t* group_scales, const float* codebook,
+    void* q_f16, size_t numel, cudaStream_t stream) {
+    if (numel == 0) return Status::Ok();
+    const size_t packed_bytes = numel / 2;
+    unpack_w4a8_kernel<<<static_cast<unsigned>((packed_bytes + 255) / 256), 256, 0, stream>>>(
+        packed, group_scales, codebook, static_cast<__half*>(q_f16), packed_bytes);
+    CMOSS_CHECK_CUDA(cudaGetLastError());
+    return Status::Ok();
+}
+
+Status qwen35_dequantize_convrot_embeddings(
+    const int8_t* rows_i8, const float* scales, float* out_f32,
+    int64_t rows, int64_t cols, cudaStream_t stream) {
+    if (rows <= 0 || cols <= 0) return Status::Ok();
+    if (cols % 256 != 0) return Status::Error(ErrorCode::InvalidArgument, "Unsupported embedding width for ConvRot");
+    const int64_t groups = rows * (cols / 256);
+    dequantize_convrot_embeddings_kernel<<<static_cast<unsigned>((groups + 7) / 8), 256, 0, stream>>>(
+        rows_i8, scales, out_f32, groups, static_cast<int>(cols / 256));
+    CMOSS_CHECK_CUDA(cudaGetLastError());
+    return Status::Ok();
+}
 
 Status dit_linear_epilogue_f32(
     float* y, const float* row_scale, const float* col_scale, const void* bias,

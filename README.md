@@ -17,7 +17,12 @@ cMOSS 是一个专为 MOSS-Image 打造的本地文生图推理程序，内置�
 
 ## 当前局限
 
-目前支持 Windows 平台和 INT8 量化模型。
+目前仅支持 Windows 平台。
+
+| 模型 | 支持的权重 |
+| --- | --- |
+| MOSS-Image DiT | BF16、INT8 ConvRot、FP16 |
+| Qwen3.5-9B 文本编码器 | BF16、INT8 ConvRot、W4A8 GPTQ、FP16 |
 
 - **NVIDIA** 使用 CUDA 12.9 和 CUTLASS 构建，面向计算能力 5.0 及以上的显卡，需要兼容的 NVIDIA 驱动。`sm_70`（如 Tesla V100）自动使用 `SM70_VOLTA` 优化路径，其余显卡使用 `GENERIC_CUDA`。驱动首次加载通用内核时可能需要即时编译 PTX。
 - **AMD** 使用 ROCm 10.2 的 HIP 构建，GEMM 由随程序编译的 HIP 内核执行。需要兼容的 AMD 驱动，默认构建 `gfx9-generic`、`gfx10-1-generic`、`gfx10-3-generic`、`gfx11-generic` 和 `gfx12-generic` 架构族内核。
@@ -40,4 +45,4 @@ cMOSS 是一个专为 MOSS-Image 打造的本地文生图推理程序，内置�
 
 - **缺少显卡运行时 / 驱动不兼容**：NVIDIA 显卡请将驱动更新至 **580 及以上版本**；AMD 显卡请确保已安装兼容的最新版驱动。同时请确认压缩包内随附的运行时 DLL 文件已完整解压并与 `cmoss.exe` 位于同一目录。
 - **找不到模型**：请打开 `config.ini`，检查里面的模型路径（文本编码器、扩散模型、VAE）是否填写正确、对应文件是否真实存在。
-- **模型加载错误**：请检查是否使用了不兼容的模型格式（目前仅支持 INT8 量化模型），以及各模型文件是否与 `config.ini` 中的配置项一一对应、下载是否完整。
+- **模型加载错误**：请核对权重是否属于上表支持的格式，以及模型文件是否与 `config.ini` 中的配置项对应、下载是否完整。

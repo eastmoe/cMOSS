@@ -69,8 +69,10 @@ bool is_path_inside_root(const fs::path& root, const fs::path& candidate) {
     return true;
 }
 
-std::string infer_dit_tag(const std::string& filename_lower) {
+std::string infer_precision_tag(const std::string& filename_lower) {
     if (filename_lower.find("int8_convrot") != std::string::npos) return "int8_convrot";
+    if (filename_lower.find("w4a8") != std::string::npos) return "w4a8";
+    if (filename_lower.find("bf16") != std::string::npos) return "bf16";
     if (filename_lower.find("fp16_fixed") != std::string::npos) return "fp16_fixed";
     if (filename_lower.find("fp8") != std::string::npos) return "fp8";
     if (filename_lower.find("fp4") != std::string::npos) return "fp4";
@@ -105,7 +107,7 @@ std::vector<ModelItem> scan_model_dir(
         item.name = path_to_utf8(path.stem());
         item.path = path_to_utf8(path);
         item.format = (ext == ".gguf") ? "gguf" : "safetensors";
-        item.precision_tag = infer_dit_tag(to_lower_ascii(item.id));
+        item.precision_tag = infer_precision_tag(to_lower_ascii(item.id));
         item.size_bytes = fsize;
         item.is_default = preferred;
         items.push_back(std::move(item));

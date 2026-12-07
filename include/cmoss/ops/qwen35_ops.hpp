@@ -9,6 +9,19 @@
 namespace cmoss {
 namespace cuda_ops {
 
+// INT8 operands are stored in FP16 scratch for the existing FP16/FP32 GEMM.
+Status qwen35_quantize_convrot_activation(
+    const void* x_f16, void* q_f16, float* row_scales,
+    int64_t rows, int64_t cols, cudaStream_t stream);
+
+Status qwen35_unpack_w4a8(
+    const uint8_t* packed, const uint8_t* group_scales, const float* codebook,
+    void* q_f16, size_t numel, cudaStream_t stream);
+
+Status qwen35_dequantize_convrot_embeddings(
+    const int8_t* rows_i8, const float* scales, float* out_f32,
+    int64_t rows, int64_t cols, cudaStream_t stream);
+
 Status rmsnorm_f32_to_f16_scaled(
     const float* x_f32,
     const void* w_f16,

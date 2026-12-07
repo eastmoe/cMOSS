@@ -22,10 +22,10 @@ __device__ __forceinline__ float bf16_bits_to_f32(uint16_t bits) {
     return __uint_as_float(u);
 }
 
-__global__ void bf16_to_f16_scaled_kernel(const uint16_t* __restrict__ src, __half* __restrict__ dst, float scale, size_t n) {
+__global__ void bf16_to_f16_scaled_kernel(const uint16_t* src, uint16_t* dst, float scale, size_t n) {
     const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     if (i < n) {
-        dst[i] = __float2half(bf16_bits_to_f32(src[i]) * scale);
+        dst[i] = __half_as_ushort(__float2half(bf16_bits_to_f32(src[i]) * scale));
     }
 }
 
@@ -63,7 +63,7 @@ Status bf16_to_f16_scaled(const void* src_bf16, void* dst_f16, float scale, size
     constexpr int kThreads = 256;
     const int blocks = static_cast<int>((n + kThreads - 1) / kThreads);
     bf16_to_f16_scaled_kernel<<<blocks, kThreads, 0, stream>>>(
-        static_cast<const uint16_t*>(src_bf16), static_cast<__half*>(dst_f16), scale, n);
+        static_cast<const uint16_t*>(src_bf16), static_cast<uint16_t*>(dst_f16), scale, n);
     CMOSS_CHECK_CUDA(cudaGetLastError());
     return Status::Ok();
 }

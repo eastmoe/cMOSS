@@ -235,7 +235,7 @@ try {
         $commands += "$gpuCompile $arch `"$src`" -o `"$objPath`""
     }
 
-    $serverLibs = "$libs icu.lib shell32.lib ole32.lib ws2_32.lib"
+    $serverLibs = "$libs icu.lib cabinet.lib shell32.lib ole32.lib ws2_32.lib"
     $coreObjArgs = ($coreObjs | ForEach-Object { "`"$_`"" }) -join ' '
 
     $serverCpp = @(
@@ -316,6 +316,8 @@ try {
             $vendor = if ($Backend -eq 'CUDA') { 'cutlass' } else { 'rocblas' }
             $vendorLicense = Join-Path $root "third_party/$vendor/LICENSE.txt"
             [IO.Compression.ZipFileExtensions]::CreateEntryFromFile($archive, $vendorLicense, "licenses/$vendor.txt", [IO.Compression.CompressionLevel]::Optimal) | Out-Null
+            $tokenizerLicense = Join-Path $root 'third_party/qwen35/LICENSE.txt'
+            [IO.Compression.ZipFileExtensions]::CreateEntryFromFile($archive, $tokenizerLicense, 'licenses/qwen35.txt', [IO.Compression.CompressionLevel]::Optimal) | Out-Null
             foreach ($relItem in ($stagedItems | Select-Object -Unique)) {
                 $itemPath = Join-Path $binFull $relItem
                 [IO.Compression.ZipFileExtensions]::CreateEntryFromFile($archive, $itemPath, $relItem, [IO.Compression.CompressionLevel]::Optimal) | Out-Null
