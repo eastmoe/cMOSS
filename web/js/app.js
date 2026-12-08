@@ -17,7 +17,7 @@ import {
   onDesignViewActivated,
 } from './design_studio.js';
 import { initGlassPhysics } from './glass_physics.js';
-import { renderActiveLoras, renderLoraLibrary } from './lora_picker.js';
+import { closeLoraInfoCard, initLoraInfoCard, renderActiveLoras, renderLoraLibrary } from './lora_picker.js';
 import { basenameOf, parsePngCmossMeta } from './metadata_parser.js';
 import {
   alignResolution32,
@@ -78,6 +78,7 @@ function syncInspectorToggleUI() {
 }
 
 function switchView(viewName) {
+  closeLoraInfoCard();
   state.view = viewName;
   document.body.classList.toggle('view-is-studio', viewName === 'studio');
   document.body.classList.toggle('view-is-design', viewName === 'design');
@@ -746,6 +747,9 @@ function bindEvents() {
     try {
       const data = await fetchModels(true);
       populateModelSelects(data);
+      if (state.view === 'loras') {
+        renderLoraLibrary(handleLorasChanged);
+      }
       showToast('已重新扫描模型');
     } catch (err) {
       showToast(err.message);
@@ -1093,6 +1097,7 @@ function bindEvents() {
         handleGenerate();
       }
     } else if (e.key === 'Escape') {
+      closeLoraInfoCard();
       closePromptModal();
       closeDetailModal();
       closeSettings();
@@ -1139,6 +1144,7 @@ async function boot() {
   document.body.classList.add('view-is-studio');
   applyThemeAndMaterial();
   initGlassPhysics();
+  initLoraInfoCard({ onToast: showToast });
   bindEvents();
   syncInspectorToggleUI();
   requestAnimationFrame(updateSegThumb);

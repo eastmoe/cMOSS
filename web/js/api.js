@@ -7,6 +7,12 @@ export async function fetchModels(refresh = false) {
   return res.json();
 }
 
+export async function fetchLoraInfoText(url) {
+  const res = await fetch(url);
+  if (!res.ok) throw new Error(`加载 LoRA 资料失败 (${res.status})`);
+  return res.text();
+}
+
 export async function fetchSystemStatus() {
   const res = await fetch('/api/system');
   if (!res.ok) throw new Error(`获取系统状态失败 (${res.status})`);

@@ -774,6 +774,44 @@ body.inspector-collapsed .studio-canvas-wrap {
   transform: translateY(-1px);
 }
 
+.lora-info-btn {
+  position: absolute;
+  top: 8px;
+  right: 8px;
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  border-radius: 50%;
+  border: 1px solid rgba(255, 255, 255, 0.30);
+  background: rgba(17, 20, 26, 0.72);
+  color: #FFFFFF;
+  backdrop-filter: blur(8px);
+  -webkit-backdrop-filter: blur(8px);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  opacity: 0;
+  transform: scale(0.88);
+  pointer-events: none;
+  transition: opacity var(--t-fast) ease, transform var(--t-fast) var(--ease-spring), background var(--t-fast) ease, border-color var(--t-fast) ease;
+  z-index: 2;
+}
+
+.content-card:hover .lora-info-btn,
+.content-card:focus-within .lora-info-btn,
+.content-card.is-info-open .lora-info-btn {
+  opacity: 1;
+  transform: scale(1);
+  pointer-events: auto;
+}
+
+.lora-info-btn:hover {
+  background: var(--accent);
+  border-color: transparent;
+  transform: scale(1.06);
+}
+
 .card-body {
   padding: 2px 4px 4px;
   display: flex;
@@ -1960,6 +1998,171 @@ body.inspector-collapsed .bottom-action-dock {
   font-size: 13px;
   font-weight: 600;
   cursor: pointer;
+}
+
+/* LoRA Info Floating Card Overlay */
+.lora-info-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 980;
+  background: rgba(10, 14, 22, 0.18);
+  pointer-events: auto;
+}
+
+.lora-info-card {
+  position: fixed;
+  width: min(620px, calc(100vw - 32px));
+  height: min(560px, calc(100dvh - 110px));
+  padding: 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  overflow: hidden;
+  animation: loraInfoPopIn 160ms var(--ease-spring);
+}
+
+.lora-info-card.is-txt-mode {
+  width: min(540px, calc(100vw - 32px));
+  height: auto;
+  min-height: 200px;
+  max-height: min(560px, calc(100dvh - 110px));
+}
+
+.lora-info-card.is-expanded {
+  left: 50% !important;
+  top: 50% !important;
+  transform: translate(-50%, -50%) !important;
+  width: min(1060px, calc(100vw - 48px));
+  height: min(820px, calc(100dvh - 88px));
+  max-height: calc(100dvh - 88px);
+}
+
+@keyframes loraInfoPopIn {
+  from {
+    opacity: 0;
+    transform: scale(0.95);
+  }
+  to {
+    opacity: 1;
+    transform: scale(1);
+  }
+}
+
+.lora-info-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-shrink: 0;
+}
+
+.lora-info-title-wrap {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  flex: 1;
+}
+
+.lora-info-title {
+  margin: 0;
+  font-size: 14.5px;
+  font-weight: 650;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.lora-info-type-tabs {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+.lora-info-type-pill {
+  height: 22px;
+  padding: 0 8px;
+  border-radius: var(--r-capsule);
+  border: 1px solid var(--border-hairline);
+  background: var(--bg-well);
+  color: var(--label-secondary);
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background var(--t-fast) ease, color var(--t-fast) ease, border-color var(--t-fast) ease;
+}
+
+.lora-info-type-pill.is-active {
+  background: var(--accent);
+  color: #FFFFFF;
+  border-color: transparent;
+}
+
+.lora-info-actions {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+.lora-info-body {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.lora-info-frame-wrap {
+  flex: 1;
+  min-height: 0;
+  border-radius: var(--r-sheet-inner);
+  overflow: hidden;
+  background: #FFFFFF;
+  border: 1px solid var(--border-hairline);
+}
+
+.lora-info-iframe {
+  width: 100%;
+  height: 100%;
+  border: 0;
+  display: block;
+  background: #FFFFFF;
+}
+
+.lora-info-txt {
+  flex: 1;
+  min-height: 0;
+  margin: 0;
+  padding: 14px 16px;
+  border-radius: var(--r-sheet-inner);
+  background: var(--bg-well);
+  color: var(--label-primary);
+  font-family: var(--font-mono);
+  font-size: 13px;
+  line-height: 1.65;
+  white-space: pre-wrap;
+  word-break: break-word;
+  overflow: auto;
+  user-select: text;
+}
+
+.lora-info-state {
+  flex: 1;
+  min-height: 120px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 20px;
+  border-radius: var(--r-sheet-inner);
+  background: var(--bg-well);
+  color: var(--label-secondary);
+  font-size: 13px;
+  text-align: center;
+}
+
+.lora-info-state.is-error {
+  color: var(--danger);
 }
 
 /* Toast Notifications */

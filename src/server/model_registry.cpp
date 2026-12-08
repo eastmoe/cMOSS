@@ -224,14 +224,51 @@ void ModelRegistry::scan() {
 
                 fs::path base_no_ext = entry.path();
                 base_no_ext.replace_extension();
+                const std::string base_str = path_to_utf8(base_no_ext);
                 for (const char* pext : kPreviewExts) {
-                    fs::path cand = utf8_to_path(path_to_utf8(base_no_ext) + pext);
+                    fs::path cand = utf8_to_path(base_str + pext);
                     if (fs::exists(cand, ec) && fs::is_regular_file(cand, ec)) {
                         item.has_preview = true;
                         item.preview_path = path_to_utf8(cand);
                         item.preview_url = "/api/lora-preview?id=" + url_encode(item.id);
                         break;
                     }
+                }
+
+                struct InfoCandSpec {
+                    const char* ext;
+                    const char* type;
+                };
+                static constexpr InfoCandSpec kInfoCands[] = {
+                    {".html",  "html"},
+                    {".htm",   "html"},
+                    {".mhtml", "mhtml"},
+                    {".mht",   "mhtml"},
+                    {".txt",   "txt"},
+                };
+                for (const auto& spec : kInfoCands) {
+                    const bool already_has_type = std::any_of(
+                        item.info_files.begin(), item.info_files.end(),
+                        [&](const LoraInfoFile& f) { return f.type == spec.type; });
+                    if (already_has_type) continue;
+
+                    std::error_code info_ec;
+                    fs::path cand = utf8_to_path(base_str + spec.ext);
+                    if (fs::exists(cand, info_ec) && fs::is_regular_file(cand, info_ec)) {
+                        const uint64_t info_sz = fs::file_size(cand, info_ec);
+                        if (info_ec) continue;
+                        item.info_files.push_back(LoraInfoFile{
+                            spec.type,
+                            spec.ext,
+                            path_to_utf8(cand),
+                            info_sz
+                        });
+                    }
+                }
+                if (!item.info_files.empty()) {
+                    item.has_info = true;
+                    item.info_type = item.info_files.front().type;
+                    item.info_url = "/api/lora-info?id=" + url_encode(item.id) + "&type=" + item.info_type;
                 }
                 loras.push_back(std::move(item));
             }
@@ -269,6 +306,15 @@ nlohmann::json ModelRegistry::to_json() const {
 
     nlohmann::json lora_arr = nlohmann::json::array();
     for (const auto& l : loras_) {
+        nlohmann::json info_arr = nlohmann::json::array();
+        for (const auto& f : l.info_files) {
+            info_arr.push_back({
+                {"type", f.type},
+                {"ext", f.ext},
+                {"size_bytes", f.size_bytes},
+                {"url", "/api/lora-info?id=" + url_encode(l.id) + "&type=" + f.type}
+            });
+        }
         lora_arr.push_back({
             {"id", l.id},
             {"name", l.name},
@@ -276,7 +322,11 @@ nlohmann::json ModelRegistry::to_json() const {
             {"path", l.path},
             {"size_bytes", l.size_bytes},
             {"has_preview", l.has_preview},
-            {"preview_url", l.preview_url}
+            {"preview_url", l.preview_url},
+            {"has_info", l.has_info},
+            {"info_type", l.info_type},
+            {"info_url", l.info_url},
+            {"info_files", std::move(info_arr)}
         });
     }
 
@@ -391,6 +441,43 @@ Result<ResolvedFile> ModelRegistry::resolve_lora_preview(const std::string& id) 
             }
             const std::string ext = to_lower_ascii(path_to_utf8(cand.extension()));
             return ResolvedFile{l.preview_path, infer_image_mime(ext)};
+        }
+    }
+    return Status::Error(ErrorCode::IoError, "LoRA id not found: " + id);
+}
+
+Result<LoraInfoFile> ModelRegistry::resolve_lora_info(const std::string& id, const std::string& preferred_type) const {
+    if (!is_safe_relative_id(id)) {
+        return Status::Error(ErrorCode::InvalidArgument, "Unsafe LoRA info id");
+    }
+    std::lock_guard<std::mutex> lock(mutex_);
+    const std::string target_l = to_lower_ascii(id);
+    const std::string pref_l = to_lower_ascii(preferred_type);
+    for (const auto& l : loras_) {
+        if (to_lower_ascii(l.id) == target_l) {
+            if (!l.has_info || l.info_files.empty()) {
+                return Status::Error(ErrorCode::IoError, "LoRA has no info file");
+            }
+            const LoraInfoFile* chosen = nullptr;
+            if (pref_l.empty()) {
+                chosen = &l.info_files.front();
+            } else {
+                for (const auto& f : l.info_files) {
+                    if (to_lower_ascii(f.type) == pref_l) {
+                        chosen = &f;
+                        break;
+                    }
+                }
+                if (!chosen) {
+                    return Status::Error(ErrorCode::IoError, "Requested LoRA info type not found: " + preferred_type);
+                }
+            }
+            const fs::path root = utf8_to_path(cfg_.lora_dir);
+            const fs::path cand = utf8_to_path(chosen->path);
+            if (!is_path_inside_root(root, cand)) {
+                return Status::Error(ErrorCode::InvalidArgument, "LoRA info path escapes root");
+            }
+            return *chosen;
         }
     }
     return Status::Error(ErrorCode::IoError, "LoRA id not found: " + id);

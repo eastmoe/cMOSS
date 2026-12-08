@@ -1,6 +1,7 @@
 #include <httplib/httplib.h>
 
 #include "cmoss/server/http_server.hpp"
+#include "cmoss/server/mhtml_parser.hpp"
 #include "cmoss/core/version.hpp"
 #include "cmoss/core/logger.hpp"
 
@@ -205,6 +206,7 @@ struct HttpServer::Impl {
     httplib::Server svr;
     std::thread async_thread;
     std::mutex designs_mutex;
+    MhtmlArchiveCache mhtml_cache;
 
     Impl(ModelRegistry& r, GalleryStore& g, JobManager& j, EmbeddedAssets& a, SystemControlCallbacks sc)
         : registry(r), gallery(g), jobs(j), assets(a), sys_ctrl(std::move(sc)) {
@@ -343,6 +345,93 @@ struct HttpServer::Impl {
             }
             res.set_header("Cache-Control", "public, max-age=3600");
             res.set_content(bytes, resolved.value().mime_type);
+        });
+
+        svr.Get("/api/lora-info", [this](const httplib::Request& req, httplib::Response& res) {
+            if (!req.has_param("id")) {
+                set_json_error(res, 400, "InvalidArgument", "Missing id query parameter");
+                return;
+            }
+            const std::string id = req.get_param_value("id");
+            const std::string type_pref = req.has_param("type") ? req.get_param_value("type") : std::string{};
+            auto resolved = registry.resolve_lora_info(id, type_pref);
+            if (!resolved.ok()) {
+                const int code = (resolved.status().code() == ErrorCode::InvalidArgument) ? 400 : 404;
+                set_json_error(res, code, error_code_name(resolved.status().code()), resolved.status().message());
+                return;
+            }
+
+            const auto& info = resolved.value();
+            if (info.type == "txt") {
+                const std::string raw = read_file_bytes(info.path);
+                const std::string utf8 = normalize_text_to_utf8(raw);
+                res.set_header("Cache-Control", "no-cache");
+                res.set_content(utf8, "text/plain; charset=utf-8");
+                return;
+            }
+            if (info.type == "html") {
+                const std::string raw = read_file_bytes(info.path);
+                if (raw.empty() && info.size_bytes > 0) {
+                    set_json_error(res, 404, "IoError", "Unable to read LoRA HTML info file");
+                    return;
+                }
+                const std::string html = inject_base_target_blank(raw);
+                res.set_header("Cache-Control", "no-cache");
+                res.set_content(html, "text/html; charset=utf-8");
+                return;
+            }
+            if (info.type == "mhtml") {
+                auto rendered = mhtml_cache.render_root_html(info.path, id);
+                if (!rendered.ok()) {
+                    const int code = (rendered.status().code() == ErrorCode::ParseError) ? 422 : 500;
+                    set_json_error(res, code, error_code_name(rendered.status().code()), rendered.status().message());
+                    return;
+                }
+                res.set_header("Cache-Control", "no-cache");
+                res.set_content(rendered.value(), "text/html; charset=utf-8");
+                return;
+            }
+
+            set_json_error(res, 400, "InvalidArgument", "Unsupported LoRA info type");
+        });
+
+        svr.Get("/api/lora-info-part", [this](const httplib::Request& req, httplib::Response& res) {
+            if (!req.has_param("id") || !req.has_param("part")) {
+                set_json_error(res, 400, "InvalidArgument", "Missing id or part query parameter");
+                return;
+            }
+            const std::string id = req.get_param_value("id");
+            const std::string part_str = req.get_param_value("part");
+            size_t part_idx = 0;
+            try {
+                size_t parsed = 0;
+                const unsigned long long val = std::stoull(part_str, &parsed);
+                if (parsed != part_str.size()) {
+                    set_json_error(res, 400, "InvalidArgument", "Invalid part index");
+                    return;
+                }
+                part_idx = static_cast<size_t>(val);
+            } catch (...) {
+                set_json_error(res, 400, "InvalidArgument", "Invalid part index");
+                return;
+            }
+
+            auto resolved = registry.resolve_lora_info(id, "mhtml");
+            if (!resolved.ok()) {
+                const int code = (resolved.status().code() == ErrorCode::InvalidArgument) ? 400 : 404;
+                set_json_error(res, code, error_code_name(resolved.status().code()), resolved.status().message());
+                return;
+            }
+
+            auto part_res = mhtml_cache.read_part(resolved.value().path, id, part_idx);
+            if (!part_res.ok()) {
+                const int code = (part_res.status().code() == ErrorCode::InvalidArgument) ? 400 : 404;
+                set_json_error(res, code, error_code_name(part_res.status().code()), part_res.status().message());
+                return;
+            }
+
+            res.set_header("Cache-Control", "private, max-age=3600");
+            res.set_content(part_res.value().bytes, part_res.value().content_type);
         });
 
         svr.Post("/api/generate", [this](const httplib::Request& req, httplib::Response& res) {

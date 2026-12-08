@@ -33,6 +33,13 @@ struct ModelItem {
     bool is_default = false;
 };
 
+struct LoraInfoFile {
+    std::string type;       // "html" | "mhtml" | "txt"
+    std::string ext;        // ".html", ".htm", ".mhtml", ".mht", ".txt"
+    std::string path;       // full UTF-8 path on disk
+    uint64_t size_bytes = 0;
+};
+
 struct LoraItem {
     std::string id;
     std::string name;
@@ -42,6 +49,10 @@ struct LoraItem {
     bool has_preview = false;
     std::string preview_path;
     std::string preview_url;
+    bool has_info = false;
+    std::string info_type;  // primary type: "html" | "mhtml" | "txt"
+    std::string info_url;   // "/api/lora-info?id=..."
+    std::vector<LoraInfoFile> info_files;
 };
 
 struct ResolvedFile {
@@ -70,6 +81,7 @@ public:
     std::string resolve_lora_path(const std::string& id_or_path) const;
 
     Result<ResolvedFile> resolve_lora_preview(const std::string& id) const;
+    Result<LoraInfoFile> resolve_lora_info(const std::string& id, const std::string& preferred_type = {}) const;
 
     size_t dit_count() const;
     size_t te_count() const;

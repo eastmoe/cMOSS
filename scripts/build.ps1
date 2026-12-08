@@ -392,6 +392,7 @@ try {
         'src/server/browser_launcher.cpp',
         'src/server/embedded_assets.cpp',
         'src/server/model_registry.cpp',
+        'src/server/mhtml_parser.cpp',
         'src/server/server_config.cpp',
         'src/server/gallery_store.cpp',
         'src/server/job_manager.cpp',
