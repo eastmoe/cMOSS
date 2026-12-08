@@ -64,14 +64,16 @@ namespace cMOSS.Installer.Common
 
             string nvmlDriver = null;
             string nvmlCuda = null;
-            ProbeNvml(out nvmlDriver, out nvmlCuda);
+            int nvmlDeviceCount = -1;
+            ProbeNvml(out nvmlDriver, out nvmlCuda, out nvmlDeviceCount);
             if (string.IsNullOrEmpty(nvmlCuda))
             {
                 nvmlCuda = ProbeNvCudaDriverVersion();
             }
 
             List<RegGpuEntry> regEntries = ReadVideoClassRegistry();
-            List<DxgiAdapterInfo> adapters = EnumerateDxgiAdapters();
+            Dictionary<string, int> pciDeviceCounts = CountPresentPciDisplayDevices();
+            List<DxgiAdapterInfo> adapters = DeduplicateAdapters(EnumerateDxgiAdapters(), pciDeviceCounts, nvmlDeviceCount);
 
             foreach (DxgiAdapterInfo ad in adapters)
             {
@@ -222,12 +224,15 @@ namespace cMOSS.Installer.Common
             return string.Format("Windows (Build {0})", build);
         }
 
-        private sealed class DxgiAdapterInfo
+        internal sealed class DxgiAdapterInfo
         {
             public string Description;
             public uint VendorId;
             public uint DeviceId;
+            public uint SubSysId;
+            public uint Revision;
             public ulong DedicatedVram;
+            public long AdapterLuid;
         }
 
         private static List<DxgiAdapterInfo> EnumerateDxgiAdapters()
@@ -255,15 +260,18 @@ namespace cMOSS.Installer.Common
                         NativeMethods.DXGI_ADAPTER_DESC1 desc;
                         if (adapter.GetDesc1(out desc) == 0)
                         {
-                            bool isSw = (desc.Flags & NativeMethods.DXGI_ADAPTER_FLAG_SOFTWARE) != 0;
-                            if (!isSw && desc.VendorId != 0x1414)
+                            bool isSwOrRemote = (desc.Flags & (NativeMethods.DXGI_ADAPTER_FLAG_SOFTWARE | NativeMethods.DXGI_ADAPTER_FLAG_REMOTE)) != 0;
+                            if (!isSwOrRemote && desc.VendorId != 0x1414)
                             {
                                 result.Add(new DxgiAdapterInfo
                                 {
                                     Description = (desc.Description ?? "").Trim('\0', ' '),
                                     VendorId = desc.VendorId,
                                     DeviceId = desc.DeviceId,
-                                    DedicatedVram = desc.DedicatedVideoMemory.ToUInt64()
+                                    SubSysId = desc.SubSysId,
+                                    Revision = desc.Revision,
+                                    DedicatedVram = desc.DedicatedVideoMemory.ToUInt64(),
+                                    AdapterLuid = desc.AdapterLuid
                                 });
                             }
                         }
@@ -280,6 +288,231 @@ namespace cMOSS.Installer.Common
                 if (factory != null) Marshal.ReleaseComObject(factory);
             }
             return result;
+        }
+
+        internal static List<DxgiAdapterInfo> DeduplicateAdapters(
+            List<DxgiAdapterInfo> rawAdapters,
+            Dictionary<string, int> pciDeviceCounts,
+            int nvmlDeviceCount)
+        {
+            List<DxgiAdapterInfo> step1 = new List<DxgiAdapterInfo>();
+            if (rawAdapters == null || rawAdapters.Count == 0)
+            {
+                return step1;
+            }
+
+            // Pass 1: Deduplicate by AdapterLuid (or full signature when LUID == 0)
+            Dictionary<long, int> luidToIndex = new Dictionary<long, int>();
+            HashSet<string> zeroLuidSigs = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (DxgiAdapterInfo ad in rawAdapters)
+            {
+                if (ad == null) continue;
+                if (ad.AdapterLuid != 0)
+                {
+                    int existingIdx;
+                    if (luidToIndex.TryGetValue(ad.AdapterLuid, out existingIdx))
+                    {
+                        if (ad.DedicatedVram > step1[existingIdx].DedicatedVram)
+                        {
+                            step1[existingIdx] = ad;
+                        }
+                    }
+                    else
+                    {
+                        luidToIndex[ad.AdapterLuid] = step1.Count;
+                        step1.Add(ad);
+                    }
+                }
+                else
+                {
+                    string sig = string.Format(
+                        "{0:X4}:{1:X4}:{2:X8}:{3:X2}:{4}:{5}",
+                        ad.VendorId,
+                        ad.DeviceId,
+                        ad.SubSysId,
+                        ad.Revision,
+                        ad.DedicatedVram,
+                        (ad.Description ?? "").Trim());
+                    if (zeroLuidSigs.Add(sig))
+                    {
+                        step1.Add(ad);
+                    }
+                }
+            }
+
+            // Pass 2: Cap per-PCI-model count using currently present physical PCI display devices
+            List<DxgiAdapterInfo> step2;
+            if (pciDeviceCounts != null && pciDeviceCounts.Count > 0)
+            {
+                Dictionary<string, List<int>> modelIndices = new Dictionary<string, List<int>>(StringComparer.OrdinalIgnoreCase);
+                for (int i = 0; i < step1.Count; i++)
+                {
+                    string venDev = string.Format("VEN_{0:X4}&DEV_{1:X4}", step1[i].VendorId, step1[i].DeviceId);
+                    List<int> list;
+                    if (!modelIndices.TryGetValue(venDev, out list))
+                    {
+                        list = new List<int>();
+                        modelIndices[venDev] = list;
+                    }
+                    list.Add(i);
+                }
+
+                bool[] dropped = new bool[step1.Count];
+                foreach (KeyValuePair<string, List<int>> kv in modelIndices)
+                {
+                    int maxPhys;
+                    if (pciDeviceCounts.TryGetValue(kv.Key, out maxPhys) && maxPhys > 0 && kv.Value.Count > maxPhys)
+                    {
+                        List<int> sorted = new List<int>(kv.Value);
+                        sorted.Sort((a, b) =>
+                        {
+                            int cmp = step1[b].DedicatedVram.CompareTo(step1[a].DedicatedVram);
+                            return cmp != 0 ? cmp : a.CompareTo(b);
+                        });
+                        for (int k = maxPhys; k < sorted.Count; k++)
+                        {
+                            dropped[sorted[k]] = true;
+                        }
+                    }
+                }
+
+                step2 = new List<DxgiAdapterInfo>(step1.Count);
+                for (int i = 0; i < step1.Count; i++)
+                {
+                    if (!dropped[i]) step2.Add(step1[i]);
+                }
+            }
+            else
+            {
+                step2 = step1;
+            }
+
+            // Pass 3: Cap NVIDIA adapter count using NVML physical device count
+            List<DxgiAdapterInfo> result = new List<DxgiAdapterInfo>(step2);
+            if (nvmlDeviceCount > 0)
+            {
+                int nvidiaCount = 0;
+                foreach (DxgiAdapterInfo ad in result)
+                {
+                    if (ad.VendorId == 0x10DE) nvidiaCount++;
+                }
+
+                while (nvidiaCount > nvmlDeviceCount)
+                {
+                    int removeIdx = -1;
+
+                    // Prefer removing an exact duplicate NVIDIA entry (same DeviceId, VRAM, Description)
+                    for (int i = 0; i < result.Count && removeIdx < 0; i++)
+                    {
+                        if (result[i].VendorId != 0x10DE) continue;
+                        for (int j = i + 1; j < result.Count; j++)
+                        {
+                            if (result[j].VendorId != 0x10DE) continue;
+                            if (result[j].DeviceId == result[i].DeviceId &&
+                                result[j].DedicatedVram == result[i].DedicatedVram &&
+                                string.Equals((result[j].Description ?? "").Trim(), (result[i].Description ?? "").Trim(), StringComparison.OrdinalIgnoreCase))
+                            {
+                                removeIdx = j;
+                                break;
+                            }
+                        }
+                    }
+
+                    // Fallback: remove lower-VRAM duplicate sharing (VendorId, DeviceId)
+                    if (removeIdx < 0)
+                    {
+                        for (int i = 0; i < result.Count && removeIdx < 0; i++)
+                        {
+                            if (result[i].VendorId != 0x10DE) continue;
+                            for (int j = i + 1; j < result.Count; j++)
+                            {
+                                if (result[j].VendorId != 0x10DE) continue;
+                                if (result[j].DeviceId == result[i].DeviceId)
+                                {
+                                    removeIdx = (result[j].DedicatedVram <= result[i].DedicatedVram) ? j : i;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+
+                    if (removeIdx < 0) break;
+                    result.RemoveAt(removeIdx);
+                    nvidiaCount--;
+                }
+            }
+
+            return result;
+        }
+
+        private static Dictionary<string, int> CountPresentPciDisplayDevices()
+        {
+            Dictionary<string, int> counts = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+            IntPtr devInfo = IntPtr.Zero;
+            try
+            {
+                Guid displayClass = new Guid("4d36e968-e325-11ce-bfc1-08002be10318");
+                devInfo = NativeMethods.SetupDiGetClassDevsW(ref displayClass, "PCI", IntPtr.Zero, NativeMethods.DIGCF_PRESENT);
+                if (devInfo == IntPtr.Zero || devInfo == new IntPtr(-1))
+                {
+                    devInfo = IntPtr.Zero;
+                    return counts;
+                }
+
+                uint idx = 0;
+                byte[] buf = new byte[4096];
+                while (true)
+                {
+                    NativeMethods.SP_DEVINFO_DATA devData = new NativeMethods.SP_DEVINFO_DATA();
+                    devData.cbSize = (uint)Marshal.SizeOf(typeof(NativeMethods.SP_DEVINFO_DATA));
+                    if (!NativeMethods.SetupDiEnumDeviceInfo(devInfo, idx, ref devData)) break;
+                    idx++;
+
+                    uint regType;
+                    uint reqSize;
+                    bool ok = NativeMethods.SetupDiGetDeviceRegistryPropertyW(
+                        devInfo,
+                        ref devData,
+                        NativeMethods.SPDRP_HARDWAREID,
+                        out regType,
+                        buf,
+                        (uint)buf.Length,
+                        out reqSize);
+                    if (!ok && reqSize > (uint)buf.Length && reqSize <= 65536)
+                    {
+                        buf = new byte[reqSize];
+                        ok = NativeMethods.SetupDiGetDeviceRegistryPropertyW(
+                            devInfo,
+                            ref devData,
+                            NativeMethods.SPDRP_HARDWAREID,
+                            out regType,
+                            buf,
+                            (uint)buf.Length,
+                            out reqSize);
+                    }
+
+                    if (!ok || reqSize == 0) continue;
+                    int byteLen = (int)Math.Min(reqSize, (uint)buf.Length);
+                    string hwidsUpper = Encoding.Unicode.GetString(buf, 0, byteLen).ToUpperInvariant();
+                    Match m = Regex.Match(hwidsUpper, @"VEN_([0-9A-F]{4})&DEV_([0-9A-F]{4})");
+                    if (m.Success)
+                    {
+                        string venDev = "VEN_" + m.Groups[1].Value + "&DEV_" + m.Groups[2].Value;
+                        int prev;
+                        counts.TryGetValue(venDev, out prev);
+                        counts[venDev] = prev + 1;
+                    }
+                }
+            }
+            catch { }
+            finally
+            {
+                if (devInfo != IntPtr.Zero)
+                {
+                    NativeMethods.SetupDiDestroyDeviceInfoList(devInfo);
+                }
+            }
+            return counts;
         }
 
         private sealed class RegGpuEntry
@@ -357,10 +590,11 @@ namespace cMOSS.Installer.Common
             return null;
         }
 
-        private static void ProbeNvml(out string driverVersion, out string cudaVersion)
+        private static void ProbeNvml(out string driverVersion, out string cudaVersion, out int deviceCount)
         {
             driverVersion = null;
             cudaVersion = null;
+            deviceCount = -1;
             IntPtr hMod = NativeMethods.LoadLibraryW("nvml.dll");
             if (hMod == IntPtr.Zero)
             {
@@ -378,6 +612,11 @@ namespace cMOSS.Installer.Common
                 IntPtr pShut = NativeMethods.GetProcAddress(hMod, "nvmlShutdown");
                 IntPtr pDrv = NativeMethods.GetProcAddress(hMod, "nvmlSystemGetDriverVersion");
                 IntPtr pCuda = NativeMethods.GetProcAddress(hMod, "nvmlSystemGetCudaDriverVersion_v2");
+                IntPtr pCnt = NativeMethods.GetProcAddress(hMod, "nvmlDeviceGetCount_v2");
+                if (pCnt == IntPtr.Zero)
+                {
+                    pCnt = NativeMethods.GetProcAddress(hMod, "nvmlDeviceGetCount");
+                }
 
                 if (pInit == IntPtr.Zero || pDrv == IntPtr.Zero) return;
 
@@ -400,6 +639,16 @@ namespace cMOSS.Installer.Common
                         if (fnCuda(out cv) == 0 && cv > 0)
                         {
                             cudaVersion = string.Format("{0}.{1}", cv / 1000, (cv % 1000) / 10);
+                        }
+                    }
+
+                    if (pCnt != IntPtr.Zero)
+                    {
+                        var fnCnt = (NativeMethods.NvmlDeviceGetCountDelegate)Marshal.GetDelegateForFunctionPointer(pCnt, typeof(NativeMethods.NvmlDeviceGetCountDelegate));
+                        uint cnt;
+                        if (fnCnt(out cnt) == 0)
+                        {
+                            deviceCount = (int)cnt;
                         }
                     }
                 }

@@ -32,6 +32,7 @@ namespace cMOSS.Installer.Common
         public static extern int DwmExtendFrameIntoClientArea(IntPtr hwnd, ref MARGINS pMarInset);
 
         // DXGI Interop for live GPU enumeration
+        public const uint DXGI_ADAPTER_FLAG_REMOTE = 1;
         public const uint DXGI_ADAPTER_FLAG_SOFTWARE = 2;
 
         [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
@@ -108,6 +109,9 @@ namespace cMOSS.Installer.Common
 
         [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
         public delegate int NvmlSystemGetCudaDriverVersionDelegate(out int cudaDriverVersion);
+
+        [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+        public delegate int NvmlDeviceGetCountDelegate(out uint deviceCount);
 
         [UnmanagedFunctionPointer(CallingConvention.StdCall)]
         public delegate int CuDriverGetVersionDelegate(out int driverVersion);
@@ -413,5 +417,47 @@ namespace cMOSS.Installer.Common
                 if (dlg != null) Marshal.ReleaseComObject(dlg);
             }
         }
+
+        // SetupAPI for counting currently present physical PCI display devices
+        public const uint DIGCF_PRESENT = 0x00000002;
+        public const uint SPDRP_HARDWAREID = 0x00000001;
+
+        [StructLayout(LayoutKind.Sequential)]
+        public struct SP_DEVINFO_DATA
+        {
+            public uint cbSize;
+            public Guid ClassGuid;
+            public uint DevInst;
+            public IntPtr Reserved;
+        }
+
+        [DllImport("setupapi.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        public static extern IntPtr SetupDiGetClassDevsW(
+            ref Guid ClassGuid,
+            string Enumerator,
+            IntPtr hwndParent,
+            uint Flags);
+
+        [DllImport("setupapi.dll", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        public static extern bool SetupDiEnumDeviceInfo(
+            IntPtr DeviceInfoSet,
+            uint MemberIndex,
+            ref SP_DEVINFO_DATA DeviceInfoData);
+
+        [DllImport("setupapi.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        public static extern bool SetupDiGetDeviceRegistryPropertyW(
+            IntPtr DeviceInfoSet,
+            ref SP_DEVINFO_DATA DeviceInfoData,
+            uint Property,
+            out uint PropertyRegDataType,
+            byte[] PropertyBuffer,
+            uint PropertyBufferSize,
+            out uint RequiredSize);
+
+        [DllImport("setupapi.dll", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        public static extern bool SetupDiDestroyDeviceInfoList(IntPtr DeviceInfoSet);
     }
 }

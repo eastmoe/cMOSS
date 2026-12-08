@@ -192,6 +192,7 @@ namespace cMOSS.Installer.Setup
             {
                 VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
                 HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled,
+                FocusVisualStyle = null,
                 Padding = new Thickness(0, 0, 6, 0),
                 Content = _pageHost
             };

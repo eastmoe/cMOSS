@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.IO;
 using System.Net;
 using System.Threading;
@@ -71,6 +72,9 @@ namespace cMOSS.Installer.Setup
                     Console.WriteLine(string.Format("  GPU: {0} | VRAM={1} | Driver={2} | Backend={3}",
                         g.Name, FluentTheme.FormatBytes(g.VramBytes), g.DriverVersion, g.RecommendedBackend));
                 }
+
+                // 1b. GPU adapter deduplication unit checks
+                RunGpuDeduplicationSelfTests();
 
                 // 2. ModelScope catalog
                 ModelCatalogResult cat = ModelCatalog.FetchCatalog(env.MaxCompatibleVramBytes);
@@ -172,6 +176,66 @@ namespace cMOSS.Installer.Setup
                 Console.Error.WriteLine("SETUP_SELF_TEST_FAILED: " + ex);
                 return 1;
             }
+        }
+
+        private static void RunGpuDeduplicationSelfTests()
+        {
+            const ulong gb8 = 8UL * 1024UL * 1024UL * 1024UL;
+            const ulong gb24 = 24UL * 1024UL * 1024UL * 1024UL;
+
+            // 1. Single GPU duplicated with same LUID -> count == 1
+            var case1 = new List<GpuDetector.DxgiAdapterInfo>
+            {
+                new GpuDetector.DxgiAdapterInfo { Description = "NVIDIA GeForce RTX 3070 Laptop GPU", VendorId = 0x10DE, DeviceId = 0x249D, DedicatedVram = gb8, AdapterLuid = 0x1234 },
+                new GpuDetector.DxgiAdapterInfo { Description = "NVIDIA GeForce RTX 3070 Laptop GPU", VendorId = 0x10DE, DeviceId = 0x249D, DedicatedVram = gb8, AdapterLuid = 0x1234 }
+            };
+            var res1 = GpuDetector.DeduplicateAdapters(case1, new Dictionary<string, int>(), -1);
+            if (res1.Count != 1) throw new InvalidOperationException("Dedup test 1 failed: expected 1, got " + res1.Count);
+
+            // 2. Single GPU duplicated with different LUIDs (0 VRAM + 8 GB VRAM), pciDeviceCounts = 1, nvmlDeviceCount = 1 -> count == 1, kept 8 GB
+            var case2 = new List<GpuDetector.DxgiAdapterInfo>
+            {
+                new GpuDetector.DxgiAdapterInfo { Description = "NVIDIA GeForce RTX 3070 Laptop GPU", VendorId = 0x10DE, DeviceId = 0x249D, DedicatedVram = 0, AdapterLuid = 0x1111 },
+                new GpuDetector.DxgiAdapterInfo { Description = "NVIDIA GeForce RTX 3070 Laptop GPU", VendorId = 0x10DE, DeviceId = 0x249D, DedicatedVram = gb8, AdapterLuid = 0x2222 }
+            };
+            var pci2 = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+            pci2["VEN_10DE&DEV_249D"] = 1;
+            var res2 = GpuDetector.DeduplicateAdapters(case2, pci2, 1);
+            if (res2.Count != 1 || res2[0].DedicatedVram != gb8)
+                throw new InvalidOperationException("Dedup test 2 failed: count=" + res2.Count);
+
+            // 3. Single NVIDIA GPU duplicated with different LUIDs, empty pciDeviceCounts, nvmlDeviceCount = 1 -> count == 1
+            var case3 = new List<GpuDetector.DxgiAdapterInfo>
+            {
+                new GpuDetector.DxgiAdapterInfo { Description = "NVIDIA GeForce RTX 3070 Laptop GPU", VendorId = 0x10DE, DeviceId = 0x249D, DedicatedVram = gb8, AdapterLuid = 0x1111 },
+                new GpuDetector.DxgiAdapterInfo { Description = "NVIDIA GeForce RTX 3070 Laptop GPU", VendorId = 0x10DE, DeviceId = 0x249D, DedicatedVram = gb8, AdapterLuid = 0x2222 }
+            };
+            var res3 = GpuDetector.DeduplicateAdapters(case3, new Dictionary<string, int>(), 1);
+            if (res3.Count != 1) throw new InvalidOperationException("Dedup test 3 failed: expected 1, got " + res3.Count);
+
+            // 4. Genuine dual identical RTX 4090s with different LUIDs, pciDeviceCounts = 2, nvmlDeviceCount = 2 -> count == 2
+            var case4 = new List<GpuDetector.DxgiAdapterInfo>
+            {
+                new GpuDetector.DxgiAdapterInfo { Description = "NVIDIA GeForce RTX 4090", VendorId = 0x10DE, DeviceId = 0x2684, DedicatedVram = gb24, AdapterLuid = 0x3333 },
+                new GpuDetector.DxgiAdapterInfo { Description = "NVIDIA GeForce RTX 4090", VendorId = 0x10DE, DeviceId = 0x2684, DedicatedVram = gb24, AdapterLuid = 0x4444 }
+            };
+            var pci4 = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+            pci4["VEN_10DE&DEV_2684"] = 2;
+            var res4 = GpuDetector.DeduplicateAdapters(case4, pci4, 2);
+            if (res4.Count != 2) throw new InvalidOperationException("Dedup test 4 failed: expected 2, got " + res4.Count);
+
+            // 5. Single AMD GPU duplicated with different LUIDs, pciDeviceCounts = 1, nvmlDeviceCount = -1 -> count == 1
+            var case5 = new List<GpuDetector.DxgiAdapterInfo>
+            {
+                new GpuDetector.DxgiAdapterInfo { Description = "AMD Radeon RX 7900 XTX", VendorId = 0x1002, DeviceId = 0x744C, DedicatedVram = gb24, AdapterLuid = 0x5555 },
+                new GpuDetector.DxgiAdapterInfo { Description = "AMD Radeon RX 7900 XTX", VendorId = 0x1002, DeviceId = 0x744C, DedicatedVram = gb24, AdapterLuid = 0x6666 }
+            };
+            var pci5 = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+            pci5["VEN_1002&DEV_744C"] = 1;
+            var res5 = GpuDetector.DeduplicateAdapters(case5, pci5, -1);
+            if (res5.Count != 1) throw new InvalidOperationException("Dedup test 5 failed: expected 1, got " + res5.Count);
+
+            Console.WriteLine("GPU_DEDUP_SELF_TESTS_OK");
         }
     }
 }
