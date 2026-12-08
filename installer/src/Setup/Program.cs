@@ -104,6 +104,10 @@ namespace cMOSS.Installer.Setup
 
                 // 4. Verify config.ini contents & Requirement 4 lora_dir fallback
                 CmossConfig parsedCfg = ConfigIniWriter.ReadIfExists(iniPath);
+                if (parsedCfg.RamUnique)
+                {
+                    throw new InvalidOperationException("Expected default ram_unique=false in generated config.ini");
+                }
                 string expectedLora = Path.Combine(installDir, "models", "loras");
                 if (!string.Equals(parsedCfg.LoraDir, expectedLora, StringComparison.OrdinalIgnoreCase))
                 {
@@ -150,6 +154,7 @@ namespace cMOSS.Installer.Setup
                 CmossConfig customCfg = ConfigIniWriter.ReadIfExists(iniPath);
                 customCfg.Port = 9999;
                 customCfg.LoraDir = @"C:\custom\loras";
+                customCfg.RamUnique = true;
                 ConfigIniWriter.Write(iniPath, customCfg);
 
                 SetupState upgradeState = new SetupState();
@@ -159,7 +164,7 @@ namespace cMOSS.Installer.Setup
                 PayloadInstaller.InstallCore(upgradeState, false, CancellationToken.None, null, null);
 
                 CmossConfig afterUpgrade = ConfigIniWriter.ReadIfExists(iniPath);
-                if (afterUpgrade.Port != 9999 || afterUpgrade.LoraDir != @"C:\custom\loras")
+                if (afterUpgrade.Port != 9999 || afterUpgrade.LoraDir != @"C:\custom\loras" || !afterUpgrade.RamUnique)
                 {
                     throw new InvalidOperationException("UpgradePreserveConfig overwrote custom config.ini!");
                 }

@@ -18,6 +18,7 @@ namespace cMOSS.Installer.Setup.Pages
         private readonly CheckBox _autoOpenToggle;
         private readonly CheckBox _autoStartToggle;
         private readonly CheckBox _keepDitToggle;
+        private readonly CheckBox _ramUniqueToggle;
         private readonly TextBox _vramBudgetBox;
 
         public string StepTitle { get { return "网络服务"; } }
@@ -126,6 +127,25 @@ namespace cMOSS.Installer.Setup.Pages
             _keepDitToggle.SetResourceReference(FrameworkElement.StyleProperty, "FluentCheckBoxStyle");
             memBody.Children.Add(_keepDitToggle);
 
+            StackPanel ramUniqueRow = new StackPanel
+            {
+                Orientation = Orientation.Horizontal,
+                Margin = new Thickness(0, 0, 0, 8)
+            };
+            _ramUniqueToggle = new CheckBox
+            {
+                Content = "启用单份权重驻留以节约系统内存 (ram_unique)",
+                IsChecked = false,
+                VerticalAlignment = VerticalAlignment.Center,
+                ToolTip = "开启后模型权重按需映射读取，关闭整份权重的进程 RAM 缓存，可显著降低系统内存占用（默认关闭）。"
+            };
+            _ramUniqueToggle.SetResourceReference(FrameworkElement.StyleProperty, "FluentCheckBoxStyle");
+            ramUniqueRow.Children.Add(_ramUniqueToggle);
+            ramUniqueRow.Children.Add(FluentTheme.CreateHelpButton(
+                "单份权重驻留 (ram_unique) 说明",
+                "开启后，服务端按需映射模型文件，关闭整份权重的进程 RAM 缓存，可大幅降低系统内存占用；适合小内存环境（默认关闭）。"));
+            memBody.Children.Add(ramUniqueRow);
+
             Grid vramRow = new Grid();
             vramRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(220) });
             vramRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(100) });
@@ -190,6 +210,7 @@ namespace cMOSS.Installer.Setup.Pages
             _autoOpenToggle.IsChecked = state.AutoOpenBrowser;
             _autoStartToggle.IsChecked = state.AutoStartOnBoot;
             _keepDitToggle.IsChecked = state.KeepDitOnGpu;
+            _ramUniqueToggle.IsChecked = state.RamUnique;
             _vramBudgetBox.Text = state.VramBudgetGb.ToString(System.Globalization.CultureInfo.InvariantCulture);
             CheckPort();
         }
@@ -212,6 +233,7 @@ namespace cMOSS.Installer.Setup.Pages
             state.AutoOpenBrowser = _autoOpenToggle.IsChecked == true;
             state.AutoStartOnBoot = _autoStartToggle.IsChecked == true;
             state.KeepDitOnGpu = _keepDitToggle.IsChecked == true;
+            state.RamUnique = _ramUniqueToggle.IsChecked == true;
             state.VramBudgetGb = budget;
 
             string iniPath = Path.Combine(state.InstallDir, "config.ini");

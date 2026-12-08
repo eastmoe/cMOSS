@@ -84,6 +84,7 @@ namespace cMOSS.Installer.Setup
             AutoOpenBrowser = true;
             AutoStartOnBoot = false;
             KeepDitOnGpu = true;
+            RamUnique = false;
             VramBudgetGb = 0.0;
 
             CreateDesktopShortcut = true;
