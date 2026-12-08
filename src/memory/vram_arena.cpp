@@ -117,7 +117,8 @@ Result<void*> VramArena::allocate_scratch(size_t bytes, size_t alignment) {
     if (aligned_offset < persistent_top_) {
         std::ostringstream oss;
         oss << "VramArena scratch OOM: requested " << bytes << " bytes collides with persistent_top="
-            << persistent_top_ << " (aligned_offset=" << aligned_offset << ")";
+            << persistent_top_ << " (aligned_offset=" << aligned_offset << ", capacity=" << capacity_
+            << ", scratch_used=" << scratch_used_bytes() << ", free=" << free_bytes() << ")";
         return Status::Error(ErrorCode::OutOfMemory, oss.str());
     }
     scratch_bottom_ = aligned_offset;

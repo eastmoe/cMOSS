@@ -491,8 +491,8 @@ Status MossDiT::run_linear(
         weight = sc.unpacked_f16;
         col_scales = sc.weight_row_scales;
     }
-    for (int64_t row_off = 0; row_off < M; row_off += kMaxLinearChunk) {
-        const int64_t cur_M = std::min(kMaxLinearChunk, M - row_off);
+    for (int64_t row_off = 0; row_off < M; row_off += sc.linear_chunk) {
+        const int64_t cur_M = std::min(sc.linear_chunk, M - row_off);
         const float* x_chunk = x_f32 + row_off * w.in_features * (input_situ ? 2 : 1);
         float* y_chunk = y_f32 + row_off * w.out_features;
 
@@ -555,34 +555,15 @@ Status MossDiT::forward(
     if (H_lat <= 0 || W_lat <= 0 || text_len <= 0) {
         return Status::Error(ErrorCode::InvalidArgument, "Invalid DiT input dimensions");
     }
-    const bool graph_eligible = !io_on_device && !stream && graph_stream_ && &arena == graph_arena_;
-    GraphEntry* graph = nullptr;
-    bool warm = false;
-    if (graph_eligible) {
-        stream = graph_stream_;
-        GraphKey key{H_lat, W_lat, text_len, arena.scratch_mark(), arena.persistent_mark(), skip_layers};
-        std::sort(key.skip_layers.begin(), key.skip_layers.end());
-        auto found = std::find_if(graphs_.begin(), graphs_.end(), [&](const GraphEntry& entry) { return entry.key == key; });
-        if (found == graphs_.end()) {
-            if (graphs_.size() == 4) graphs_.pop_back();
-            graphs_.emplace_front(std::move(key));
-            warm = true;
-        } else {
-            graphs_.splice(graphs_.begin(), graphs_, found);
-        }
-        graph = &graphs_.front();
-    }
-
     const int64_t img_len = H_lat * W_lat;
     const int64_t S = img_len + text_len;
-    const int64_t chunk_S = std::min(S, kMaxLinearChunk);
-    const int64_t work_rows = std::max(chunk_S, text_len);
     const int64_t D = cfg_.dim;     // 3072
     const int64_t F = cfg_.ffn_dim; // 8192
     const int64_t C = cfg_.latent_channels; // 128
 
     std::unordered_set<int> skip_set(skip_layers.begin(), skip_layers.end());
 
+    const auto scratch_mark = arena.scratch_mark();
     VramArena::ScopedScratch arena_scope(arena);
     auto alloc_f32 = [&](size_t numel) -> Result<float*> {
         auto r = arena.allocate_scratch(numel * sizeof(float), 256);
@@ -596,15 +577,6 @@ Status MossDiT::forward(
     };
 
     ScratchContext sc;
-    {
-        // Large enough for chunk_S * 16384 * 2 (or chunk_S * 8192 * 2 + chunk_S * rank * 2)
-        auto r = alloc_void(static_cast<size_t>(chunk_S) * 16384ULL * 2ULL); if (!r.ok()) return r.status();
-        sc.act_f16 = r.value();
-    }
-    {
-        auto r = alloc_f32(static_cast<size_t>(chunk_S)); if (!r.ok()) return r.status();
-        sc.row_scales = r.value();
-    }
     if (max_unpacked_elems_) {
         auto r = alloc_void(max_unpacked_elems_ * 2ULL); if (!r.ok()) return r.status();
         sc.unpacked_f16 = r.value();
@@ -613,23 +585,13 @@ Status MossDiT::forward(
         auto r = alloc_f32(max_weight_rows_); if (!r.ok()) return r.status();
         sc.weight_row_scales = r.value();
     }
-    if (lora_bypass_count_ > 0) {
-        auto r1 = alloc_f32(static_cast<size_t>(chunk_S) * max_lora_rank_); if (!r1.ok()) return r1.status();
-        auto r2 = alloc_f32(static_cast<size_t>(chunk_S) * max_lora_out_); if (!r2.ok()) return r2.status();
-        sc.lora_tmp_f32 = r1.value();
-        sc.lora_delta_f32 = r2.value();
-    }
-
     auto x_r = alloc_f32(static_cast<size_t>(S * D)); if (!x_r.ok()) return x_r.status();
     auto y_r = alloc_f32(static_cast<size_t>(S * D)); if (!y_r.ok()) return y_r.status();
-    auto qkv_r = alloc_f32(static_cast<size_t>(work_rows * 3 * D)); if (!qkv_r.ok()) return qkv_r.status();
     auto q_r = alloc_f32(static_cast<size_t>(S * D)); if (!q_r.ok()) return q_r.status();
     auto k_r = alloc_f32(static_cast<size_t>(S * D)); if (!k_r.ok()) return k_r.status();
     auto v_r = alloc_f32(static_cast<size_t>(S * D)); if (!v_r.ok()) return v_r.status();
     auto attn_out_r = alloc_f32(static_cast<size_t>(S * D)); if (!attn_out_r.ok()) return attn_out_r.status();
-    auto ffn_buf_r = alloc_f32(static_cast<size_t>(work_rows * 2 * F)); if (!ffn_buf_r.ok()) return ffn_buf_r.status();
     auto ffn_gate_r = alloc_f32(static_cast<size_t>(text_len * F)); if (!ffn_gate_r.ok()) return ffn_gate_r.status();
-    auto ffn_act_r = alloc_f32(static_cast<size_t>(work_rows * F)); if (!ffn_act_r.ok()) return ffn_act_r.status();
 
     auto pos_ids_r = alloc_f32(static_cast<size_t>(S * 4)); if (!pos_ids_r.ok()) return pos_ids_r.status();
     float* rope = nullptr;
@@ -686,16 +648,75 @@ Status MossDiT::forward(
         legacy_out = out.value();
     }
 
+    float* proj_buf = nullptr;
+    float* ffn_act = nullptr;
+    auto allocate_chunk = [&](int64_t chunk) -> Status {
+        auto act = alloc_void(static_cast<size_t>(chunk) * 16384ULL * sizeof(uint16_t));
+        if (!act.ok()) return act.status();
+        sc.act_f16 = act.value();
+        auto scales = alloc_f32(static_cast<size_t>(chunk));
+        if (!scales.ok()) return scales.status();
+        sc.row_scales = scales.value();
+        if (lora_bypass_count_ > 0) {
+            auto tmp = alloc_f32(static_cast<size_t>(chunk) * max_lora_rank_);
+            if (!tmp.ok()) return tmp.status();
+            auto delta = alloc_f32(static_cast<size_t>(chunk) * max_lora_out_);
+            if (!delta.ok()) return delta.status();
+            sc.lora_tmp_f32 = tmp.value();
+            sc.lora_delta_f32 = delta.value();
+        }
+        // The QKV projection is consumed before the FFN writes its projection on the same stream.
+        const int64_t work_rows = std::max(chunk, text_len);
+        auto projection = alloc_f32(static_cast<size_t>(work_rows * std::max(3 * D, 2 * F)));
+        if (!projection.ok()) return projection.status();
+        proj_buf = projection.value();
+        const int64_t ffn_rows = options_.fuse_situ && lora_bypass_count_ == 0 ? text_len : work_rows;
+        auto activation = alloc_f32(static_cast<size_t>(ffn_rows * F));
+        if (!activation.ok()) return activation.status();
+        ffn_act = activation.value();
+        sc.linear_chunk = chunk;
+        return Status::Ok();
+    };
+
+    // Try smaller tiles before enqueuing GPU work. Rewind each rejected layout.
+    constexpr int64_t min_chunk = 256;
+    const auto chunk_mark = arena.scratch_mark();
+    int64_t chunk_S = std::min(S, kMaxLinearChunk);
+    for (;;) {
+        auto status = allocate_chunk(chunk_S);
+        if (status.ok()) break;
+        if (status.code() != ErrorCode::OutOfMemory || chunk_S <= min_chunk) return status;
+        arena.reset_scratch(chunk_mark);
+        chunk_S = std::max(min_chunk, chunk_S / 2);
+    }
+
+    const bool graph_eligible = !io_on_device && !stream && graph_stream_ && &arena == graph_arena_;
+    GraphEntry* graph = nullptr;
+    bool warm = false;
+    if (graph_eligible) {
+        stream = graph_stream_;
+        GraphKey key{H_lat, W_lat, text_len, scratch_mark, arena.persistent_mark(), skip_layers};
+        std::sort(key.skip_layers.begin(), key.skip_layers.end());
+        auto found = std::find_if(graphs_.begin(), graphs_.end(), [&](const GraphEntry& entry) { return entry.key == key; });
+        if (found == graphs_.end()) {
+            if (graphs_.size() == 4) graphs_.pop_back();
+            graphs_.emplace_front(std::move(key));
+            warm = true;
+        } else {
+            graphs_.splice(graphs_.begin(), graphs_, found);
+        }
+        graph = &graphs_.front();
+    }
+
     float* x = x_r.value();
     float* y = y_r.value();
-    float* qkv = qkv_r.value();
+    float* qkv = proj_buf;
     float* q = q_r.value();
     float* k = k_r.value();
     float* v = v_r.value();
     float* attn_out = attn_out_r.value();
-    float* ffn_buf = ffn_buf_r.value();
+    float* ffn_buf = proj_buf;
     float* ffn_gate = ffn_gate_r.value();
-    float* ffn_act = ffn_act_r.value();
     float* pos_ids = pos_ids_r.value();
     float* t_emb = t_emb_r.value();
     float* vec = vec_r.value();

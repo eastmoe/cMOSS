@@ -19,6 +19,7 @@ namespace cMOSS.Installer.Common
         public string LoraDir = "";
 
         public bool KeepDitOnGpu = true;
+        public bool RamUnique = false;
         public double VramBudgetGb = 0.0;
 
         public string OutputDir = "outputs";
@@ -73,6 +74,8 @@ namespace cMOSS.Installer.Common
             sb.Append("[memory]\n");
             sb.Append("# 空闲时保留上次未应用 LoRA 的 DiT 权重，可在显存不足时自动释放（true / false）\n");
             sb.AppendFormat("keep_dit_on_gpu = {0}\n", cfg.KeepDitOnGpu ? "true" : "false");
+            sb.Append("# 单份权重驻留（true / false），按需映射模型文件，关闭整份权重的 RAM 缓存\n");
+            sb.AppendFormat("ram_unique = {0}\n", cfg.RamUnique ? "true" : "false");
             sb.Append("# 本进程推理显存预算（GiB），0 = 自动（最多 24 GiB）\n");
             sb.AppendFormat("vram_budget_gb = {0}\n\n", cfg.VramBudgetGb.ToString(System.Globalization.CultureInfo.InvariantCulture));
 
@@ -132,6 +135,11 @@ namespace cMOSS.Installer.Common
                 {
                     if (key == "keep_dit_on_gpu")
                         cfg.KeepDitOnGpu = val == "true" || val == "1" || val == "yes" || val == "on";
+                    else if (key == "ram_unique")
+                    {
+                        string enabled = val.ToLowerInvariant();
+                        cfg.RamUnique = enabled == "true" || enabled == "1" || enabled == "yes" || enabled == "on";
+                    }
                     else if (key == "vram_budget_gb")
                     {
                         double b;

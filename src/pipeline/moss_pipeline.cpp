@@ -106,12 +106,18 @@ Result<size_t> available_vram(double budget_gb, size_t resident_bytes) {
 Result<VramArena> create_workspace(double budget_gb, size_t resident_bytes) {
     auto capacity = available_vram(budget_gb, resident_bytes);
     if (!capacity.ok()) return capacity.status();
-    for (size_t bytes = capacity.value();; bytes -= bytes / 8) {
+    constexpr size_t gib = 1ULL << 30;
+    constexpr size_t small_step = 128ULL << 20;
+    for (size_t bytes = capacity.value();;) {
         auto arena = VramArena::create(bytes);
         // WDDM can refuse one large allocation even when cudaMemGetInfo reports space.
-        if (arena.ok() || arena.status().code() != ErrorCode::OutOfMemory || bytes <= (1ULL << 30)) {
+        if (arena.ok() || arena.status().code() != ErrorCode::OutOfMemory || bytes <= gib) {
             return arena;
         }
+        // Preserve headroom for activations on small cards when the first allocation fails.
+        const bool near_small_limit = capacity.value() + resident_bytes <= 8 * gib && capacity.value() - bytes < gib;
+        const size_t step = near_small_limit ? small_step : bytes / 8;
+        bytes = std::max(gib, bytes - step);
     }
 }
 
@@ -157,6 +163,7 @@ Status MossPipeline::generate(
 
     auto dit_opts = req.dit_opts;
     dit_opts.lora_fp32_bypass = dit_opts.lora_fp32_bypass || req.loras.size() > 1;
+    const auto host_policy = ram_unique_ ? HostModelPolicy::OnDemandMmap : req.host_model_policy;
     const bool can_cache_dit = keep_dit_on_gpu_ && req.loras.empty();
     if (resident_dit_ && (!can_cache_dit || resident_dit_->path != req.dit_path || resident_dit_->options != dit_opts)) {
         resident_dit_.reset();
@@ -210,7 +217,7 @@ Status MossPipeline::generate(
     {
         ScopedNvtxRange range("Stage 1 Qwen3.5 TE");
         ScopedTimer te_timer;
-        auto te_st_res = host_models_.open(req.text_encoder_path, req.host_model_policy);
+        auto te_st_res = host_models_.open(req.text_encoder_path, host_policy);
         if (!te_st_res.ok()) return te_st_res.status();
         const auto& te_reader = *te_st_res.value().reader;
         auto tok_res = Qwen35Tokenizer::load_from_safetensors(te_reader);
@@ -257,14 +264,15 @@ Status MossPipeline::generate(
         ScopedNvtxRange range("Stage 2 MOSS DiT");
         ScopedTimer dit_timer;
         CMOSS_RETURN_IF_ERROR(check_stage(PipelineStage::LoadingDiT, "Loading MOSS-Image 5B DiT"));
-        auto run_dit = [&](const auto& source) -> Status {
+        auto run_dit = [&]<typename Reader>() -> Status {
+            auto source = host_models_.open<Reader>(req.dit_path, host_policy);
             if (!source.ok()) return source.status();
-            const auto& reader = *source.value().reader;
             const auto& revision = source.value().revision;
             if (resident_dit_ && resident_dit_->revision != revision) resident_dit_.reset();
             const bool cache_hit = static_cast<bool>(resident_dit_);
             if (can_cache_dit && !resident_dit_) {
                 // DiT keeps its stored weight dtype and uses 256-byte alignment for each tensor.
+                const auto& reader = *source.value().reader;
                 const size_t weight_bytes = reader.total_tensor_bytes() + reader.tensors().size() * 255;
                 auto capacity = available_vram(req.vram_budget_gb, 0);
                 if (capacity.ok() && weight_bytes > 0 && weight_bytes < capacity.value()) {
@@ -280,6 +288,7 @@ Status MossPipeline::generate(
                     }
                 }
             }
+            if (ram_unique_ && resident_dit_) source.value().reader.reset();
 
             ConditioningSet conds;
             conds.pos = emb_pos.data.data();
@@ -324,7 +333,17 @@ Status MossPipeline::generate(
                     return sample(resident_dit_->model, arena);
                 }
                 MossDiT dit(dit_opts);
-                CMOSS_RETURN_IF_ERROR(dit.load(reader, arena, staging));
+                // An OOM may evict the GPU copy after its file view has been closed.
+                if (!source.value().reader) {
+                    auto reopened = host_models_.open<Reader>(req.dit_path, host_policy);
+                    if (!reopened.ok()) return reopened.status();
+                    if (reopened.value().revision != revision) {
+                        return Status::Error(ErrorCode::IoError, "DiT model changed while generating");
+                    }
+                    source.value().reader = std::move(reopened.value().reader);
+                }
+                CMOSS_RETURN_IF_ERROR(dit.load(*source.value().reader, arena, staging));
+                if (ram_unique_) source.value().reader.reset();
                 for (const auto& lspec : req.loras) {
                     if (lspec.path.empty()) continue;
                     auto lres = LoraWeights::load_from_safetensors(lspec.path, lspec.strength);
@@ -335,8 +354,8 @@ Status MossPipeline::generate(
             });
         };
         CMOSS_RETURN_IF_ERROR(is_gguf_path(req.dit_path)
-            ? run_dit(host_models_.open<GgufReader>(req.dit_path, req.host_model_policy))
-            : run_dit(host_models_.open(req.dit_path, req.host_model_policy)));
+            ? run_dit.operator()<GgufReader>()
+            : run_dit.operator()<SafetensorsReader>());
         out.dit_ms = dit_timer.elapsed_ms();
     }
 
@@ -348,12 +367,21 @@ Status MossPipeline::generate(
         ScopedNvtxRange range("Stage 3 FLUX.2 VAE");
         ScopedTimer vae_timer;
         CMOSS_RETURN_IF_ERROR(check_stage(PipelineStage::LoadingVAE, "Loading FLUX.2 VAE"));
-        auto vae_st_res = host_models_.open(req.vae_path, req.host_model_policy);
-        if (!vae_st_res.ok()) return vae_st_res.status();
+        auto source = host_models_.open(req.vae_path, host_policy);
+        if (!source.ok()) return source.status();
         auto options = req.vae_opts;
         auto decode = [&](VramArena& arena) -> Status {
             Flux2VaeDecoder vae(req.vae_precision);
-            CMOSS_RETURN_IF_ERROR(vae.load(*vae_st_res.value().reader, arena, staging));
+            if (!source.value().reader) {
+                auto reopened = host_models_.open(req.vae_path, host_policy);
+                if (!reopened.ok()) return reopened.status();
+                if (reopened.value().revision != source.value().revision) {
+                    return Status::Error(ErrorCode::IoError, "VAE model changed while generating");
+                }
+                source.value().reader = std::move(reopened.value().reader);
+            }
+            CMOSS_RETURN_IF_ERROR(vae.load(*source.value().reader, arena, staging));
+            if (ram_unique_) source.value().reader.reset();
             out.vae_load_ms = vae_timer.elapsed_ms();
             CMOSS_RETURN_IF_ERROR(check_stage(PipelineStage::DecodingVAE, "Decoding latent with FLUX.2 VAE"));
             CMOSS_RETURN_IF_ERROR(vae.decode_to_rgb8(

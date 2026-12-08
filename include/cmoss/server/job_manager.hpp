@@ -35,7 +35,8 @@ struct JobSubmitResponse {
 
 class JobManager {
 public:
-    explicit JobManager(GalleryStore& gallery, bool keep_dit_on_gpu = false, double vram_budget_gb = 0.0);
+    explicit JobManager(GalleryStore& gallery, bool keep_dit_on_gpu = false, double vram_budget_gb = 0.0,
+                        bool ram_unique = false);
     ~JobManager();
 
     JobManager(const JobManager&) = delete;

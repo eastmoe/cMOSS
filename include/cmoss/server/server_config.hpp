@@ -13,6 +13,7 @@ struct ServerConfig {
     int port = 8189;
     bool auto_open = true;
     bool keep_dit_on_gpu = true;
+    bool ram_unique = false;
     double vram_budget_gb = 0.0;
     ServerPathsConfig paths;
 };

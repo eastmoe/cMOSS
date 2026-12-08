@@ -136,6 +136,8 @@ Status write_commented_ini(const fs::path& ini_file, const ServerConfig& cfg) {
         << "[memory]\n"
         << "# 空闲时保留上次未应用 LoRA 的 DiT 权重，可在显存不足时自动释放（true / false）\n"
         << "keep_dit_on_gpu = " << (cfg.keep_dit_on_gpu ? "true" : "false") << "\n"
+        << "# 单份权重驻留（true / false），按需映射模型文件，关闭整份权重的 RAM 缓存\n"
+        << "ram_unique = " << (cfg.ram_unique ? "true" : "false") << "\n"
         << "# 本进程推理显存预算（GiB），0 = 自动（最多 24 GiB）\n"
         << "vram_budget_gb = " << cfg.vram_budget_gb << "\n\n"
         << "[storage]\n"
@@ -275,6 +277,10 @@ Result<ServerConfig> load_or_create_server_ini(
             if (key == "keep_dit_on_gpu") {
                 if (!parse_bool_strict(val, cfg.keep_dit_on_gpu)) {
                     return ini_parse_error(line_no, "memory.keep_dit_on_gpu 必须为 true 或 false: " + val);
+                }
+            } else if (key == "ram_unique") {
+                if (!parse_bool_strict(val, cfg.ram_unique)) {
+                    return ini_parse_error(line_no, "memory.ram_unique 必须为 true 或 false: " + val);
                 }
             } else if (key == "vram_budget_gb") {
                 if (val.empty()) {

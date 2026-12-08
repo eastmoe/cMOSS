@@ -151,6 +151,7 @@ private:
     };
 
     struct ScratchContext {
+        int64_t linear_chunk = 0;
         void* act_f16 = nullptr;
         float* row_scales = nullptr;
         void* unpacked_f16 = nullptr;

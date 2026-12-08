@@ -56,6 +56,7 @@ namespace cMOSS.Installer.Setup
         public bool AutoOpenBrowser { get; set; }
         public bool AutoStartOnBoot { get; set; }
         public bool KeepDitOnGpu { get; set; }
+        public bool RamUnique { get; set; }
         public double VramBudgetGb { get; set; }
 
         // Shortcuts
@@ -132,6 +133,7 @@ namespace cMOSS.Installer.Setup
                     Port = oldCfg.Port;
                     AutoOpenBrowser = oldCfg.AutoOpen;
                     KeepDitOnGpu = oldCfg.KeepDitOnGpu;
+                    RamUnique = oldCfg.RamUnique;
                     VramBudgetGb = oldCfg.VramBudgetGb;
                     ManualDitPath = !string.IsNullOrEmpty(oldCfg.DefaultDitPath) ? oldCfg.DefaultDitPath : oldCfg.DitDir;
                     ManualTePath = !string.IsNullOrEmpty(oldCfg.DefaultTePath) ? oldCfg.DefaultTePath : oldCfg.TeDir;
@@ -205,6 +207,7 @@ namespace cMOSS.Installer.Setup
                 Port = (Port >= 1 && Port <= 65535) ? Port : 8189,
                 AutoOpen = AutoOpenBrowser,
                 KeepDitOnGpu = KeepDitOnGpu,
+                RamUnique = RamUnique,
                 VramBudgetGb = VramBudgetGb,
                 OutputDir = Path.Combine(InstallDir, "outputs"),
                 DitDir = defaultDitDir,
