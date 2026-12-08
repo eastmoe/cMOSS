@@ -23,18 +23,22 @@ try {
     # 1. Generate multi-resolution cmoss.ico if needed
     $icoPath = Join-Path $PSScriptRoot 'assets\cmoss.ico'
     $genIcoScript = Join-Path $PSScriptRoot 'assets\generate_icon.ps1'
-    $svgPath = Join-Path $PSScriptRoot 'assets\cmoss.svg'
+    $iconSrcPath = Join-Path $PSScriptRoot 'assets\cmoss_icon.png'
+    $sidebarBgPath = Join-Path $PSScriptRoot 'assets\sidebar_bg.png'
     $needIcon = -not (Test-Path -LiteralPath $icoPath -PathType Leaf)
     if (-not $needIcon) {
         $icoTime = (Get-Item -LiteralPath $icoPath).LastWriteTimeUtc
         if ((Get-Item -LiteralPath $genIcoScript).LastWriteTimeUtc -gt $icoTime -or
-            ((Test-Path -LiteralPath $svgPath) -and (Get-Item -LiteralPath $svgPath).LastWriteTimeUtc -gt $icoTime)) {
+            ((Test-Path -LiteralPath $iconSrcPath) -and (Get-Item -LiteralPath $iconSrcPath).LastWriteTimeUtc -gt $icoTime)) {
             $needIcon = $true
         }
     }
     if ($needIcon) {
         & $genIcoScript -OutputPath $icoPath
         if ($LASTEXITCODE -ne 0) { throw 'Icon generation failed.' }
+    }
+    if (-not (Test-Path -LiteralPath $sidebarBgPath -PathType Leaf)) {
+        throw "Sidebar background asset not found: $sidebarBgPath. Run installer\assets\prepare_sidebar_bg.ps1 first."
     }
 
     # 2. Locate Roslyn csc.exe via vswhere (fallback to Framework64 csc.exe)
@@ -116,6 +120,7 @@ try {
         "/resource:`"$(Join-Path $root 'third_party\rocblas\LICENSE.txt')`",license_rocblas.txt",
         "/resource:`"$(Join-Path $root 'third_party\qwen35\LICENSE.txt')`",license_qwen35.txt",
         "/resource:`"$icoPath`",cmoss.ico",
+        "/resource:`"$sidebarBgPath`",sidebar_bg.png",
         "/resource:`"$uninstExe`",Uninstall.exe"
     )
 

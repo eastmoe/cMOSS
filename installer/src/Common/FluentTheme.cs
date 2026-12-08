@@ -450,6 +450,32 @@ namespace cMOSS.Installer.Common
             return (Style)XamlReader.Parse(xaml);
         }
 
+        public static BitmapSource LoadImageResource(string resourceName)
+        {
+            try
+            {
+                Assembly asm = Assembly.GetExecutingAssembly();
+                using (Stream s = asm.GetManifestResourceStream(resourceName))
+                {
+                    if (s == null) return null;
+                    MemoryStream ms = new MemoryStream();
+                    s.CopyTo(ms);
+                    ms.Position = 0;
+                    BitmapImage img = new BitmapImage();
+                    img.BeginInit();
+                    img.StreamSource = ms;
+                    img.CacheOption = BitmapCacheOption.OnLoad;
+                    img.EndInit();
+                    img.Freeze();
+                    return img;
+                }
+            }
+            catch
+            {
+                return null;
+            }
+        }
+
         public static void SetWindowIconFromResource(Window win, string resourceName = "cmoss.ico")
         {
             try
@@ -529,6 +555,46 @@ namespace cMOSS.Installer.Common
 
         public static UIElement CreateBrandLogo(double size)
         {
+            try
+            {
+                Assembly asm = Assembly.GetExecutingAssembly();
+                using (Stream s = asm.GetManifestResourceStream("cmoss.ico"))
+                {
+                    if (s != null)
+                    {
+                        MemoryStream ms = new MemoryStream();
+                        s.CopyTo(ms);
+                        ms.Position = 0;
+                        IconBitmapDecoder decoder = new IconBitmapDecoder(
+                            ms,
+                            BitmapCreateOptions.PreservePixelFormat,
+                            BitmapCacheOption.OnLoad);
+                        BitmapFrame best = null;
+                        foreach (BitmapFrame f in decoder.Frames)
+                        {
+                            if (best == null || f.PixelWidth > best.PixelWidth)
+                            {
+                                best = f;
+                            }
+                        }
+                        if (best != null)
+                        {
+                            best.Freeze();
+                            Image img = new Image
+                            {
+                                Source = best,
+                                Width = size,
+                                Height = size,
+                                Stretch = Stretch.Uniform
+                            };
+                            RenderOptions.SetBitmapScalingMode(img, BitmapScalingMode.Fant);
+                            return img;
+                        }
+                    }
+                }
+            }
+            catch { }
+
             Viewbox vb = new Viewbox { Width = size, Height = size };
             Canvas canvas = new Canvas { Width = 64, Height = 64 };
 

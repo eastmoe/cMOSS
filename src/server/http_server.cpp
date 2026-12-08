@@ -239,8 +239,11 @@ struct HttpServer::Impl {
         svr.Get("/index.html", [this](const httplib::Request&, httplib::Response& res) {
             serve_embedded("/index.html", res);
         });
-        svr.Get("/favicon.svg", [this](const httplib::Request&, httplib::Response& res) {
-            serve_embedded("/favicon.svg", res);
+        svr.Get("/favicon.png", [this](const httplib::Request&, httplib::Response& res) {
+            serve_embedded("/favicon.png", res);
+        });
+        svr.Get("/favicon.ico", [this](const httplib::Request&, httplib::Response& res) {
+            serve_embedded("/favicon.ico", res);
         });
         svr.Get(R"(/css/([A-Za-z0-9_.\-]+))", [this](const httplib::Request& req, httplib::Response& res) {
             serve_embedded("/css/" + req.matches[1].str(), res);

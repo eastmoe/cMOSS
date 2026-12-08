@@ -10,9 +10,11 @@ installer/
 ├── build_installer.ps1          # 一键编译 Uninstall.exe 与 cMOSS-Setup-<version>.exe
 ├── assets/
 │   ├── app.manifest             # PerMonitorV2 DPI 感知与 asInvoker 权限清单
-│   ├── cmoss.svg                # Liquid Glass 品牌矢量图标
+│   ├── cmoss_icon.png           # 源品牌图标 PNG (413x413)
 │   ├── cmoss.ico                # 多分辨率 ICO (16/32/48/64/128/256)
-│   └── generate_icon.ps1        # 使用 WPF 渲染生成 cmoss.ico
+│   ├── sidebar_bg.png           # 安装向导侧边栏去背立绘资源
+│   ├── generate_icon.ps1        # 使用 WPF 渲染生成 cmoss.ico 与 web/favicon.png
+│   └── prepare_sidebar_bg.ps1   # 侧边栏立绘裁剪、去背与柔化处理脚本
 └── src/
     ├── Common/                  # Win32/DXGI/NVML/Junction/FluentTheme/Config/ModelScope 公共模块
     ├── Setup/                   # 10 步安装向导及各页面

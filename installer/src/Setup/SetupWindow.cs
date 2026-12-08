@@ -3,7 +3,9 @@ using System.Collections.Generic;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Interop;
+using System.Windows.Media;
 using System.Windows.Media.Animation;
+using System.Windows.Media.Imaging;
 using cMOSS.Installer.Common;
 using cMOSS.Installer.Setup.Pages;
 
@@ -15,6 +17,7 @@ namespace cMOSS.Installer.Setup
         private readonly List<IWizardPage> _allPages;
         private readonly List<IWizardPage> _activePages = new List<IWizardPage>();
         private readonly StackPanel _sidebar;
+        private readonly Border _sidebarBgLayer;
         private readonly List<Border> _navItems = new List<Border>();
         private readonly List<Border> _navIndicators = new List<Border>();
         private readonly List<TextBlock> _navNumbers = new List<TextBlock>();
@@ -39,9 +42,9 @@ namespace cMOSS.Installer.Setup
         {
             _state = state;
             Title = string.Format("cMOSS 安装向导 v{0}", _state.Version);
-            Width = 900;
-            Height = 640;
-            MinWidth = 800;
+            Width = 1040;
+            Height = 650;
+            MinWidth = 900;
             MinHeight = 580;
             WindowStartupLocation = WindowStartupLocation.CenterScreen;
             FontFamily = new System.Windows.Media.FontFamily("Microsoft YaHei UI, Segoe UI");
@@ -65,13 +68,78 @@ namespace cMOSS.Installer.Setup
                 new FinishPage()
             };
 
-            // Body: Number-only left rail + Content Layer
+            // Body: Position-varying illustration sidebar + step rail + Content Layer
             Grid body = new Grid();
-            body.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(64) });
+            body.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(236) });
             body.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
 
-            // Left number-only rail
-            Grid railGrid = new Grid { Margin = new Thickness(8, 12, 8, 12) };
+            Grid sidebarHost = new Grid { ClipToBounds = true };
+
+            // Layer 0: Position-varying transparency artwork (2D orthogonal OpacityMask gradients)
+            BitmapSource sidebarArt = FluentTheme.LoadImageResource("sidebar_bg.png");
+            if (sidebarArt != null)
+            {
+                ImageBrush artBrush = new ImageBrush(sidebarArt)
+                {
+                    Stretch = Stretch.Uniform,
+                    AlignmentX = AlignmentX.Right,
+                    AlignmentY = AlignmentY.Center,
+                    Viewbox = new Rect(0.05, 0.00, 0.78, 1.00),
+                    ViewboxUnits = BrushMappingMode.RelativeToBoundingBox
+                };
+                RenderOptions.SetBitmapScalingMode(artBrush, BitmapScalingMode.Fant);
+
+                LinearGradientBrush hMask = new LinearGradientBrush
+                {
+                    StartPoint = new Point(0, 0),
+                    EndPoint = new Point(1, 0)
+                };
+                hMask.GradientStops.Add(new GradientStop(Color.FromArgb(0x0A, 0xFF, 0xFF, 0xFF), 0.00));
+                hMask.GradientStops.Add(new GradientStop(Color.FromArgb(0x26, 0xFF, 0xFF, 0xFF), 0.19));
+                hMask.GradientStops.Add(new GradientStop(Color.FromArgb(0xD0, 0xFF, 0xFF, 0xFF), 0.38));
+                hMask.GradientStops.Add(new GradientStop(Color.FromArgb(0xFF, 0xFF, 0xFF, 0xFF), 0.64));
+                hMask.GradientStops.Add(new GradientStop(Color.FromArgb(0xD8, 0xFF, 0xFF, 0xFF), 0.88));
+                hMask.GradientStops.Add(new GradientStop(Color.FromArgb(0x33, 0xFF, 0xFF, 0xFF), 1.00));
+                hMask.Freeze();
+
+                Border innerArt = new Border
+                {
+                    IsHitTestVisible = false,
+                    Background = artBrush,
+                    OpacityMask = hMask
+                };
+
+                LinearGradientBrush vMask = new LinearGradientBrush
+                {
+                    StartPoint = new Point(0, 0),
+                    EndPoint = new Point(0, 1)
+                };
+                vMask.GradientStops.Add(new GradientStop(Color.FromArgb(0x14, 0xFF, 0xFF, 0xFF), 0.00));
+                vMask.GradientStops.Add(new GradientStop(Color.FromArgb(0xD8, 0xFF, 0xFF, 0xFF), 0.13));
+                vMask.GradientStops.Add(new GradientStop(Color.FromArgb(0xFF, 0xFF, 0xFF, 0xFF), 0.28));
+                vMask.GradientStops.Add(new GradientStop(Color.FromArgb(0xF0, 0xFF, 0xFF, 0xFF), 0.68));
+                vMask.GradientStops.Add(new GradientStop(Color.FromArgb(0x80, 0xFF, 0xFF, 0xFF), 0.88));
+                vMask.GradientStops.Add(new GradientStop(Color.FromArgb(0x14, 0xFF, 0xFF, 0xFF), 1.00));
+                vMask.Freeze();
+
+                _sidebarBgLayer = new Border
+                {
+                    ClipToBounds = true,
+                    IsHitTestVisible = false,
+                    OpacityMask = vMask,
+                    Child = innerArt
+                };
+                UpdateSidebarArtworkTheme();
+                sidebarHost.Children.Add(_sidebarBgLayer);
+            }
+
+            // Layer 1: Left compact step-number rail
+            Grid railGrid = new Grid
+            {
+                Width = 44,
+                HorizontalAlignment = HorizontalAlignment.Left,
+                Margin = new Thickness(8, 12, 0, 12)
+            };
             railGrid.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
             railGrid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
 
@@ -92,7 +160,8 @@ namespace cMOSS.Installer.Setup
             Grid.SetRow(_themeBtn, 1);
             railGrid.Children.Add(_themeBtn);
 
-            body.Children.Add(railGrid);
+            sidebarHost.Children.Add(railGrid);
+            body.Children.Add(sidebarHost);
 
             // Right elevated content card
             Border contentLayer = new Border
@@ -246,11 +315,20 @@ namespace cMOSS.Installer.Setup
             RefreshNavButtons();
         }
 
+        private void UpdateSidebarArtworkTheme()
+        {
+            if (_sidebarBgLayer != null)
+            {
+                _sidebarBgLayer.Opacity = _state.IsDarkTheme ? 0.88 : 0.96;
+            }
+        }
+
         private void ToggleTheme()
         {
             _state.IsDarkTheme = !_state.IsDarkTheme;
             _themeBtn.Content = _state.IsDarkTheme ? "\u2600" : "\u263E";
             FluentTheme.ApplyWin11Backdrop(this, _state.IsDarkTheme);
+            UpdateSidebarArtworkTheme();
         }
 
         private void OnWindowClosing(object sender, System.ComponentModel.CancelEventArgs e)
@@ -319,7 +397,7 @@ namespace cMOSS.Installer.Setup
                 _navNumbers[i].Text = (i + 1).ToString();
                 _navNumbers[i].FontWeight = isCurrent ? FontWeights.Bold : FontWeights.SemiBold;
                 _navNumbers[i].SetResourceReference(TextBlock.ForegroundProperty,
-                    isCurrent ? "AccentBrush" : (isDone ? "SuccessBrush" : "TextTertiaryBrush"));
+                    isCurrent ? "AccentBrush" : (isDone ? "SuccessBrush" : "TextSecondaryBrush"));
             }
         }
 
@@ -378,7 +456,11 @@ namespace cMOSS.Installer.Setup
         {
             // Cycle Light/Dark and verify both 3-step UpgradePreserveConfig and 11-step FreshInstall workflows
             FluentTheme.ApplyPalette(Resources, false);
+            _state.IsDarkTheme = false;
+            UpdateSidebarArtworkTheme();
             FluentTheme.ApplyPalette(Resources, true);
+            _state.IsDarkTheme = true;
+            UpdateSidebarArtworkTheme();
 
             // 1) Verify 3-step UpgradePreserveConfig workflow
             _state.HasValidExistingInstall = true;

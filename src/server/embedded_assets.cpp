@@ -31,7 +31,8 @@ constexpr AssetEntry kAssets[] = {
     {"/js/glass_physics.js",   "js/glass_physics.js",     IDR_WEB_GLASS_PHYSICS_JS,   "application/javascript; charset=utf-8"},
     {"/js/layout_compiler.js", "js/layout_compiler.js",   IDR_WEB_LAYOUT_COMPILER_JS, "application/javascript; charset=utf-8"},
     {"/js/design_studio.js",   "js/design_studio.js",     IDR_WEB_DESIGN_STUDIO_JS,   "application/javascript; charset=utf-8"},
-    {"/favicon.svg",           "favicon.svg",             IDR_WEB_FAVICON_SVG,        "image/svg+xml; charset=utf-8"},
+    {"/favicon.png",           "favicon.png",             IDR_WEB_FAVICON_PNG,        "image/png"},
+    {"/favicon.ico",           "favicon.ico",             IDR_WEB_FAVICON_ICO,        "image/x-icon"},
 };
 
 } // namespace
