@@ -92,6 +92,60 @@ Status ini_parse_error(size_t line_no, const std::string& detail) {
         "INI 格式错误 (第 " + std::to_string(line_no) + " 行): " + detail);
 }
 
+std::string escape_ini_multiline(const std::string& s) {
+    std::string out = "\"";
+    out.reserve(s.size() + 16);
+    for (char c : s) {
+        if (c == '\\') out += "\\\\";
+        else if (c == '"') out += "\\\"";
+        else if (c == '\n') out += "\\n";
+        else if (c == '\t') out += "\\t";
+        else if (c == '\r') continue;
+        else out.push_back(c);
+    }
+    out.push_back('"');
+    return out;
+}
+
+bool unescape_ini_multiline(const std::string& raw, std::string& out_val, std::string& out_err) {
+    const std::string s = trim_ws(raw);
+    if (s.empty()) {
+        out_val.clear();
+        return true;
+    }
+
+    std::string inner;
+    if (s.front() == '"' || s.front() == '\'') {
+        const char q = s.front();
+        if (s.size() < 2 || s.back() != q) {
+            out_err = "引号未闭合";
+            return false;
+        }
+        inner = s.substr(1, s.size() - 2);
+    } else if (s.back() == '"' || s.back() == '\'') {
+        out_err = "存在多余的闭合引号";
+        return false;
+    } else {
+        inner = s;
+    }
+
+    out_val.clear();
+    out_val.reserve(inner.size());
+    for (size_t i = 0; i < inner.size(); ++i) {
+        if (inner[i] == '\\' && i + 1 < inner.size()) {
+            const char nxt = inner[i + 1];
+            if (nxt == 'n') { out_val.push_back('\n'); ++i; continue; }
+            if (nxt == 'r') { ++i; continue; }
+            if (nxt == 't') { out_val.push_back('\t'); ++i; continue; }
+            if (nxt == '\\') { out_val.push_back('\\'); ++i; continue; }
+            if (nxt == '"') { out_val.push_back('"'); ++i; continue; }
+            if (nxt == '\'') { out_val.push_back('\''); ++i; continue; }
+        }
+        out_val.push_back(inner[i]);
+    }
+    return true;
+}
+
 Status write_commented_ini(const fs::path& ini_file, const ServerConfig& cfg) {
     std::error_code ec;
     if (ini_file.has_parent_path()) {
@@ -144,7 +198,36 @@ Status write_commented_ini(const fs::path& ini_file, const ServerConfig& cfg) {
         << "# 【填目录路径】生成图像输出文件夹（可填绝对路径或相对于本配置文件的相对路径），示例: outputs 或 D:\\cMOSS\\outputs\n"
         << "output_dir = " << cfg.paths.output_dir << "\n"
         << "# 【填目录路径，可选】前端静态资源覆盖文件夹（开发调试用，留空则使用内嵌资源）\n"
-        << "web_dir_override = " << cfg.paths.web_dir_override << "\n";
+        << "web_dir_override = " << cfg.paths.web_dir_override << "\n\n"
+        << "[ai_polish]\n"
+        << "# 是否启用 AI 润色提示词功能（true / false，默认 false）\n"
+        << "enabled = " << (cfg.ai_polish.enabled ? "true" : "false") << "\n"
+        << "# OpenAI 兼容接口地址（可填基地址如 https://api.openai.com/v1 或完整 /chat/completions 地址）\n"
+        << "api_url = " << cfg.ai_polish.api_url << "\n"
+        << "# API Key（本地模型如 Ollama/vLLM/LM Studio 可留空）\n"
+        << "api_key = " << cfg.ai_polish.api_key << "\n"
+        << "# 模型 ID（如 gpt-4o-mini、deepseek-chat、qwen3.5-27b 等）\n"
+        << "model = " << cfg.ai_polish.model << "\n"
+        << "# 思考等级（auto / none / minimal / low / medium / high，auto 表示不传该字段）\n"
+        << "reasoning_effort = " << cfg.ai_polish.reasoning_effort << "\n"
+        << "# 上下文长度上限（tokens，0 = 不限制）\n"
+        << "max_context_tokens = " << cfg.ai_polish.max_context_tokens << "\n"
+        << "# 最大输出 Token 数\n"
+        << "max_tokens = " << cfg.ai_polish.max_tokens << "\n"
+        << "# 采样温度（0.0 - 2.0）\n"
+        << "temperature = " << cfg.ai_polish.temperature << "\n"
+        << "# 核采样 Top-P（0.0 - 1.0）\n"
+        << "top_p = " << cfg.ai_polish.top_p << "\n"
+        << "# 存在惩罚（-2.0 - 2.0）\n"
+        << "presence_penalty = " << cfg.ai_polish.presence_penalty << "\n"
+        << "# 频率惩罚（-2.0 - 2.0）\n"
+        << "frequency_penalty = " << cfg.ai_polish.frequency_penalty << "\n"
+        << "# 请求超时时间（秒，5 - 600）\n"
+        << "timeout_sec = " << cfg.ai_polish.timeout_sec << "\n"
+        << "# 润色提示词模板（置于用户输入之前，非系统提示词；使用 \\n 表示换行）\n"
+        << "polish_prompt = " << escape_ini_multiline(
+               cfg.ai_polish.polish_prompt.empty() ? default_ai_polish_prompt() : cfg.ai_polish.polish_prompt)
+        << "\n";
 
     if (!ofs) {
         return Status::Error(ErrorCode::IoError, "Failed while writing INI config: " + path_to_utf8(ini_file));
@@ -165,6 +248,7 @@ Result<ServerConfig> load_or_create_server_ini(
     ServerConfig cfg;
     cfg.config_path = path_to_utf8(fs::weakly_canonical(target, ec));
     if (ec || cfg.config_path.empty()) cfg.config_path = ini_path;
+    cfg.ai_polish.polish_prompt = default_ai_polish_prompt();
 
     cfg.paths.dit_dir.clear();
     cfg.paths.default_dit_path.clear();
@@ -210,8 +294,8 @@ Result<ServerConfig> load_or_create_server_ini(
             if (sec_name.empty() || sec_name.find('[') != std::string::npos || sec_name.find(']') != std::string::npos) {
                 return ini_parse_error(line_no, "无效的节头语法: " + line);
             }
-            if (sec_name != "server" && sec_name != "models" && sec_name != "memory" && sec_name != "storage") {
-                return ini_parse_error(line_no, "未知的配置节 [" + sec_name + "]，仅支持 [server]、[models]、[memory]、[storage]");
+            if (sec_name != "server" && sec_name != "models" && sec_name != "memory" && sec_name != "storage" && sec_name != "ai_polish") {
+                return ini_parse_error(line_no, "未知的配置节 [" + sec_name + "]，仅支持 [server]、[models]、[memory]、[storage]、[ai_polish]");
             }
             section = sec_name;
             continue;
@@ -233,8 +317,14 @@ Result<ServerConfig> load_or_create_server_ini(
 
         std::string val;
         std::string quote_err;
-        if (!unquote_strict(line.substr(eq + 1), val, quote_err)) {
-            return ini_parse_error(line_no, "配置项 " + key + " 的值" + quote_err);
+        if (section == "ai_polish" && key == "polish_prompt") {
+            if (!unescape_ini_multiline(line.substr(eq + 1), val, quote_err)) {
+                return ini_parse_error(line_no, "配置项 " + key + " 的值" + quote_err);
+            }
+        } else {
+            if (!unquote_strict(line.substr(eq + 1), val, quote_err)) {
+                return ini_parse_error(line_no, "配置项 " + key + " 的值" + quote_err);
+            }
         }
 
         if (section == "server") {
@@ -309,6 +399,113 @@ Result<ServerConfig> load_or_create_server_ini(
                 cfg.paths.web_dir_override = val;
             } else {
                 return ini_parse_error(line_no, "[storage] 中存在未知配置项: " + key);
+            }
+        } else if (section == "ai_polish") {
+            if (key == "enabled") {
+                if (!parse_bool_strict(val, cfg.ai_polish.enabled)) {
+                    return ini_parse_error(line_no, "ai_polish.enabled 必须为 true 或 false: " + val);
+                }
+            } else if (key == "api_url") {
+                if (contains_ascii_ws(val)) {
+                    return ini_parse_error(line_no, "ai_polish.api_url 不能包含空白字符");
+                }
+                cfg.ai_polish.api_url = val;
+            } else if (key == "api_key") {
+                cfg.ai_polish.api_key = val;
+            } else if (key == "model") {
+                cfg.ai_polish.model = val;
+            } else if (key == "reasoning_effort") {
+                const std::string low = to_lower_ascii(trim_ws(val));
+                if (low.empty() || low == "auto") {
+                    cfg.ai_polish.reasoning_effort = "auto";
+                } else if (low == "off" || low == "none") {
+                    cfg.ai_polish.reasoning_effort = "none";
+                } else if (low == "minimal" || low == "low" || low == "medium" || low == "high") {
+                    cfg.ai_polish.reasoning_effort = low;
+                } else {
+                    return ini_parse_error(line_no, "ai_polish.reasoning_effort 必须为 auto/none/minimal/low/medium/high: " + val);
+                }
+            } else if (key == "max_context_tokens") {
+                try {
+                    size_t parsed = 0;
+                    const int v = std::stoi(val, &parsed);
+                    if (parsed != val.size() || v < 0) {
+                        return ini_parse_error(line_no, "ai_polish.max_context_tokens 必须为非负整数: " + val);
+                    }
+                    cfg.ai_polish.max_context_tokens = v;
+                } catch (...) {
+                    return ini_parse_error(line_no, "ai_polish.max_context_tokens 不是有效整数: " + val);
+                }
+            } else if (key == "max_tokens") {
+                try {
+                    size_t parsed = 0;
+                    const int v = std::stoi(val, &parsed);
+                    if (parsed != val.size() || v < 1) {
+                        return ini_parse_error(line_no, "ai_polish.max_tokens 必须为正整数: " + val);
+                    }
+                    cfg.ai_polish.max_tokens = v;
+                } catch (...) {
+                    return ini_parse_error(line_no, "ai_polish.max_tokens 不是有效整数: " + val);
+                }
+            } else if (key == "temperature") {
+                try {
+                    size_t parsed = 0;
+                    const double v = std::stod(val, &parsed);
+                    if (parsed != val.size() || !std::isfinite(v) || v < 0.0 || v > 2.0) {
+                        return ini_parse_error(line_no, "ai_polish.temperature 必须为 0.0-2.0 之间的数字: " + val);
+                    }
+                    cfg.ai_polish.temperature = v;
+                } catch (...) {
+                    return ini_parse_error(line_no, "ai_polish.temperature 不是有效数字: " + val);
+                }
+            } else if (key == "top_p") {
+                try {
+                    size_t parsed = 0;
+                    const double v = std::stod(val, &parsed);
+                    if (parsed != val.size() || !std::isfinite(v) || v <= 0.0 || v > 1.0) {
+                        return ini_parse_error(line_no, "ai_polish.top_p 必须为 (0.0, 1.0] 之间的数字: " + val);
+                    }
+                    cfg.ai_polish.top_p = v;
+                } catch (...) {
+                    return ini_parse_error(line_no, "ai_polish.top_p 不是有效数字: " + val);
+                }
+            } else if (key == "presence_penalty") {
+                try {
+                    size_t parsed = 0;
+                    const double v = std::stod(val, &parsed);
+                    if (parsed != val.size() || !std::isfinite(v) || v < -2.0 || v > 2.0) {
+                        return ini_parse_error(line_no, "ai_polish.presence_penalty 必须为 -2.0 到 2.0 之间的数字: " + val);
+                    }
+                    cfg.ai_polish.presence_penalty = v;
+                } catch (...) {
+                    return ini_parse_error(line_no, "ai_polish.presence_penalty 不是有效数字: " + val);
+                }
+            } else if (key == "frequency_penalty") {
+                try {
+                    size_t parsed = 0;
+                    const double v = std::stod(val, &parsed);
+                    if (parsed != val.size() || !std::isfinite(v) || v < -2.0 || v > 2.0) {
+                        return ini_parse_error(line_no, "ai_polish.frequency_penalty 必须为 -2.0 到 2.0 之间的数字: " + val);
+                    }
+                    cfg.ai_polish.frequency_penalty = v;
+                } catch (...) {
+                    return ini_parse_error(line_no, "ai_polish.frequency_penalty 不是有效数字: " + val);
+                }
+            } else if (key == "timeout_sec") {
+                try {
+                    size_t parsed = 0;
+                    const int v = std::stoi(val, &parsed);
+                    if (parsed != val.size() || v < 5 || v > 600) {
+                        return ini_parse_error(line_no, "ai_polish.timeout_sec 必须为 5-600 的整数: " + val);
+                    }
+                    cfg.ai_polish.timeout_sec = v;
+                } catch (...) {
+                    return ini_parse_error(line_no, "ai_polish.timeout_sec 不是有效整数: " + val);
+                }
+            } else if (key == "polish_prompt") {
+                cfg.ai_polish.polish_prompt = val;
+            } else {
+                return ini_parse_error(line_no, "[ai_polish] 中存在未知配置项: " + key);
             }
         }
     }

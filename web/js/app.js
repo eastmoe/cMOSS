@@ -3,6 +3,7 @@ import {
   clearPromptCache,
   fetchModels,
   fetchSystemStatus,
+  polishPrompt,
   restartServer,
   shutdownServer,
   subscribeJobEvents,
@@ -306,6 +307,27 @@ function syncFormFromState() {
   renderActiveLoras(handleLorasChanged);
 }
 
+function syncAiPolishUI(aiPolishInfo) {
+  if (!aiPolishInfo || typeof aiPolishInfo !== 'object') return;
+  state.aiPolish.enabled = Boolean(aiPolishInfo.enabled);
+  state.aiPolish.model = aiPolishInfo.model || '';
+  if (aiPolishInfo.reasoning_effort) {
+    state.aiPolish.reasoning_effort = aiPolishInfo.reasoning_effort;
+  }
+
+  const polishBtn = document.getElementById('btn-prompt-modal-polish');
+  if (polishBtn) {
+    polishBtn.classList.toggle('is-hidden', !state.aiPolish.enabled);
+  }
+
+  const sysEl = document.getElementById('sys-ai-polish-status');
+  if (sysEl) {
+    sysEl.textContent = state.aiPolish.enabled
+      ? `已启用 (${state.aiPolish.model || '未指定模型'})`
+      : '未启用';
+  }
+}
+
 function updateActiveModelLabel() {
   // Model selection is shown inside Settings -> 模型
 }
@@ -360,6 +382,9 @@ function updateHardwareUI(hw, job, srv) {
       setText('sys-lora-dir', srv.paths.lora_dir || '--');
       setText('sys-output-dir', srv.paths.output_dir || '--');
     }
+    if (srv.ai_polish) {
+      syncAiPolishUI(srv.ai_polish);
+    }
   }
 }
 
@@ -389,6 +414,9 @@ function populateModelSelects(data) {
   state.params.vae_model = fill('sel-vae', data.vaes, state.params.vae_model, data.defaults?.vae_id);
 
   updateActiveModelLabel();
+  if (data.ai_polish) {
+    syncAiPolishUI(data.ai_polish);
+  }
   updateHardwareUI(data.hardware, data.job);
 }
 
@@ -854,7 +882,11 @@ function bindEvents() {
   const promptModalTitle = document.getElementById('prompt-modal-title');
   const promptModalCount = document.getElementById('prompt-modal-count');
   const promptModalTextarea = document.getElementById('prompt-modal-textarea');
-  let activePromptTarget = null; // { targetEl, stateKey }
+  const promptPolishBtn = document.getElementById('btn-prompt-modal-polish');
+  const promptPolishLabel = document.getElementById('btn-prompt-modal-polish-label');
+  const promptClearBtn = document.getElementById('btn-prompt-modal-clear');
+  let activePromptTarget = null; // { targetEl, stateKey, promptType }
+  let activePolishAbort = null;
 
   const updatePromptModalCount = (val) => {
     promptModalCount.textContent = `${val.length} 字`;
@@ -871,10 +903,10 @@ function bindEvents() {
     updatePromptModalCount(val);
   };
 
-  const openPromptModal = (targetId, stateKey, title) => {
+  const openPromptModal = (targetId, stateKey, title, promptType = 'positive') => {
     const targetEl = document.getElementById(targetId);
     if (!targetEl) return;
-    activePromptTarget = { targetEl, stateKey };
+    activePromptTarget = { targetEl, stateKey, promptType };
     promptModalTitle.textContent = title || '提示词编辑';
     promptModalTextarea.value = targetEl.value;
     promptModalTextarea.placeholder = targetEl.placeholder || '在此查看或编辑完整提示词...';
@@ -888,6 +920,10 @@ function bindEvents() {
 
   const closePromptModal = () => {
     if (promptBackdrop.classList.contains('is-hidden')) return;
+    if (activePolishAbort) {
+      activePolishAbort.abort();
+      activePolishAbort = null;
+    }
     promptBackdrop.classList.add('is-hidden');
     promptBackdrop.style.display = 'none';
     const prevTarget = activePromptTarget?.targetEl;
@@ -898,9 +934,65 @@ function bindEvents() {
   document.querySelectorAll('.prompt-expand-btn').forEach((btn) => {
     btn.addEventListener('click', (ev) => {
       ev.stopPropagation();
-      openPromptModal(btn.dataset.promptTarget, btn.dataset.promptKey, btn.dataset.promptTitle);
+      openPromptModal(
+        btn.dataset.promptTarget,
+        btn.dataset.promptKey,
+        btn.dataset.promptTitle,
+        btn.dataset.promptType || 'positive'
+      );
     });
   });
+
+  if (promptPolishBtn) {
+    promptPolishBtn.addEventListener('click', async () => {
+      if (!state.aiPolish.enabled || activePolishAbort) return;
+      const rawText = promptModalTextarea.value.trim();
+      if (!rawText) {
+        showToast('请先输入待润色的提示词');
+        promptModalTextarea.focus();
+        return;
+      }
+
+      const fieldType = activePromptTarget?.promptType || 'positive';
+      const ctrl = new AbortController();
+      activePolishAbort = ctrl;
+
+      promptPolishBtn.disabled = true;
+      promptPolishBtn.classList.add('is-loading');
+      if (promptPolishLabel) promptPolishLabel.textContent = '润色中...';
+      promptModalTextarea.disabled = true;
+      if (promptClearBtn) promptClearBtn.disabled = true;
+
+      try {
+        const res = await polishPrompt({ prompt: rawText, field_type: fieldType }, ctrl.signal);
+        if (ctrl.signal.aborted) return;
+        const polished = res.polished_prompt || '';
+        if (!polished) {
+          throw new Error('模型未返回有效润色文本');
+        }
+        promptModalTextarea.value = polished;
+        syncPromptFromModal(polished);
+        const sec = ((res.elapsed_ms || 0) / 1000).toFixed(1);
+        showToast(`AI 润色完成 (${sec}s)`);
+      } catch (err) {
+        if (err?.name !== 'AbortError') {
+          showToast(`AI 润色失败: ${err.message || '未知错误'}`, 4200);
+        }
+      } finally {
+        if (activePolishAbort === ctrl) {
+          activePolishAbort = null;
+        }
+        promptPolishBtn.disabled = false;
+        promptPolishBtn.classList.remove('is-loading');
+        if (promptPolishLabel) promptPolishLabel.textContent = 'AI 润色';
+        promptModalTextarea.disabled = false;
+        if (promptClearBtn) promptClearBtn.disabled = false;
+        if (!promptBackdrop.classList.contains('is-hidden')) {
+          promptModalTextarea.focus();
+        }
+      }
+    });
+  }
 
   promptModalTextarea.addEventListener('input', (e) => {
     syncPromptFromModal(e.target.value);
@@ -1097,8 +1189,11 @@ function bindEvents() {
         handleGenerate();
       }
     } else if (e.key === 'Escape') {
+      if (!promptBackdrop.classList.contains('is-hidden')) {
+        closePromptModal();
+        return;
+      }
       closeLoraInfoCard();
-      closePromptModal();
       closeDetailModal();
       closeSettings();
       closeDesignModals();

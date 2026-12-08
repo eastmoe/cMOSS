@@ -263,7 +263,7 @@
                 <label class="field-label" for="design-summary-caption">全局提示词 (summary.caption · 必填)</label>
                 <div class="prompt-input-wrap">
                   <textarea id="design-summary-caption" class="well-textarea prompt-textarea" rows="4" placeholder="描述整体场景、构图、光线、材质与全局风格..."></textarea>
-                  <button type="button" class="prompt-expand-btn" data-prompt-target="design-summary-caption" data-prompt-title="全局提示词 (summary.caption)" aria-label="展开编辑全局提示词" title="展开大窗口编辑">
+                  <button type="button" class="prompt-expand-btn" data-prompt-target="design-summary-caption" data-prompt-type="design_summary" data-prompt-title="全局提示词 (summary.caption)" aria-label="展开编辑全局提示词" title="展开大窗口编辑">
                     <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
                       <polyline points="15 3 21 3 21 9"/><polyline points="9 21 3 21 3 15"/>
                       <line x1="21" y1="3" x2="14" y2="10"/><line x1="3" y1="21" x2="10" y2="14"/>
@@ -465,7 +465,7 @@
             <label class="field-label" for="txt-positive">正向提示词 (Positive)</label>
             <div class="prompt-input-wrap">
               <textarea id="txt-positive" class="well-textarea prompt-textarea" rows="4" placeholder="正向提示词"></textarea>
-              <button type="button" class="prompt-expand-btn" data-prompt-target="txt-positive" data-prompt-key="positive_prompt" data-prompt-title="正向提示词 (Positive)" aria-label="展开编辑正向提示词" title="展开大窗口编辑">
+              <button type="button" class="prompt-expand-btn" data-prompt-target="txt-positive" data-prompt-key="positive_prompt" data-prompt-type="positive" data-prompt-title="正向提示词 (Positive)" aria-label="展开编辑正向提示词" title="展开大窗口编辑">
                 <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
                   <polyline points="15 3 21 3 21 9"/><polyline points="9 21 3 21 3 15"/>
                   <line x1="21" y1="3" x2="14" y2="10"/><line x1="3" y1="21" x2="10" y2="14"/>
@@ -478,7 +478,7 @@
             <label class="field-label" for="txt-quality">质量引导词 (Quality)</label>
             <div class="prompt-input-wrap">
               <textarea id="txt-quality" class="well-textarea prompt-textarea" rows="2" placeholder="质量提示词"></textarea>
-              <button type="button" class="prompt-expand-btn" data-prompt-target="txt-quality" data-prompt-key="quality_prompt" data-prompt-title="质量引导词 (Quality)" aria-label="展开编辑质量引导词" title="展开大窗口编辑">
+              <button type="button" class="prompt-expand-btn" data-prompt-target="txt-quality" data-prompt-key="quality_prompt" data-prompt-type="quality" data-prompt-title="质量引导词 (Quality)" aria-label="展开编辑质量引导词" title="展开大窗口编辑">
                 <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
                   <polyline points="15 3 21 3 21 9"/><polyline points="9 21 3 21 3 15"/>
                   <line x1="21" y1="3" x2="14" y2="10"/><line x1="3" y1="21" x2="10" y2="14"/>
@@ -491,7 +491,7 @@
             <label class="field-label" for="txt-negative">负向提示词 (Negative)</label>
             <div class="prompt-input-wrap">
               <textarea id="txt-negative" class="well-textarea prompt-textarea" rows="2" placeholder="负向提示词"></textarea>
-              <button type="button" class="prompt-expand-btn" data-prompt-target="txt-negative" data-prompt-key="negative_prompt" data-prompt-title="负向提示词 (Negative)" aria-label="展开编辑负向提示词" title="展开大窗口编辑">
+              <button type="button" class="prompt-expand-btn" data-prompt-target="txt-negative" data-prompt-key="negative_prompt" data-prompt-type="negative" data-prompt-title="负向提示词 (Negative)" aria-label="展开编辑负向提示词" title="展开大窗口编辑">
                 <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
                   <polyline points="15 3 21 3 21 9"/><polyline points="9 21 3 21 3 15"/>
                   <line x1="21" y1="3" x2="14" y2="10"/><line x1="3" y1="21" x2="10" y2="14"/>
@@ -898,6 +898,10 @@
                 <span class="ios-row-label">监听地址</span>
                 <span class="ios-row-value tabular-nums" id="sys-endpoint">--</span>
               </div>
+              <div class="ios-row-inline">
+                <span class="ios-row-label">AI 提示词润色</span>
+                <span class="ios-row-value" id="sys-ai-polish-status">未启用</span>
+              </div>
               <div class="ios-row-stack">
                 <span class="ios-row-label">配置文件 (INI)</span>
                 <span class="ios-row-path tabular-nums" id="sys-config-path">--</span>
@@ -966,32 +970,6 @@
           <button type="button" id="btn-reimport-meta" class="lg-tinted lg-capsule detail-primary-btn">应用参数</button>
           <a id="btn-detail-download" class="solid-action-btn" download href="#">下载 PNG</a>
           <button type="button" id="btn-detail-delete" class="solid-danger-btn">删除</button>
-        </div>
-      </div>
-    </div>
-  </div>
-
-  <!-- Expanded Prompt Editor Modal -->
-  <div id="prompt-modal-backdrop" class="cmoss-dialog-overlay is-hidden" role="dialog" aria-modal="true" aria-labelledby="prompt-modal-title">
-    <div class="lg-regular lg-sheet prompt-editor-sheet">
-      <div class="prompt-editor-head">
-        <div class="prompt-editor-title-wrap">
-          <h2 class="prompt-editor-title" id="prompt-modal-title">正向提示词 (Positive)</h2>
-          <span class="meta-pill tabular-nums" id="prompt-modal-count">0 字</span>
-        </div>
-        <button type="button" id="btn-prompt-modal-close" class="icon-btn" aria-label="关闭提示词编辑器">
-          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
-            <line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/>
-          </svg>
-        </button>
-      </div>
-      <textarea id="prompt-modal-textarea" class="well-textarea prompt-editor-textarea" placeholder="在此查看或编辑完整提示词..."></textarea>
-      <div class="prompt-editor-footer">
-        <span class="hint-line">修改实时同步 · Esc 关闭 · Ctrl+Enter 生成</span>
-        <div class="prompt-editor-actions">
-          <button type="button" id="btn-prompt-modal-copy" class="solid-action-btn">复制</button>
-          <button type="button" id="btn-prompt-modal-clear" class="solid-danger-btn">清空</button>
-          <button type="button" id="btn-prompt-modal-done" class="lg-tinted lg-capsule prompt-done-btn">完成</button>
         </div>
       </div>
     </div>
@@ -1148,7 +1126,15 @@
 
         <div class="field-group">
           <label class="field-label" for="region-caption-input">区域视觉描述 (caption · 必填)</label>
-          <textarea id="region-caption-input" class="well-textarea" rows="3" placeholder="描述该区域的外观、材质、姿态、光线或字体排版样式..."></textarea>
+          <div class="prompt-input-wrap">
+            <textarea id="region-caption-input" class="well-textarea prompt-textarea" rows="3" placeholder="描述该区域的外观、材质、姿态、光线或字体排版样式..."></textarea>
+            <button type="button" class="prompt-expand-btn" data-prompt-target="region-caption-input" data-prompt-type="region_caption" data-prompt-title="区域视觉描述 (caption)" aria-label="展开编辑区域视觉描述" title="展开大窗口编辑">
+              <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                <polyline points="15 3 21 3 21 9"/><polyline points="9 21 3 21 3 15"/>
+                <line x1="21" y1="3" x2="14" y2="10"/><line x1="3" y1="21" x2="10" y2="14"/>
+              </svg>
+            </button>
+          </div>
         </div>
 
         <div class="design-modal-2col">
@@ -1195,6 +1181,41 @@
         <button type="button" id="btn-region-editor-delete" class="solid-danger-btn">删除区域</button>
         <div style="flex:1;"></div>
         <button type="button" id="btn-region-editor-done" class="lg-tinted lg-capsule prompt-done-btn">完成</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Expanded Prompt Editor Modal (placed after region-editor-backdrop so it stacks on top when expanded) -->
+  <div id="prompt-modal-backdrop" class="cmoss-dialog-overlay is-hidden" role="dialog" aria-modal="true" aria-labelledby="prompt-modal-title">
+    <div class="lg-regular lg-sheet prompt-editor-sheet">
+      <div class="prompt-editor-head">
+        <div class="prompt-editor-title-wrap">
+          <h2 class="prompt-editor-title" id="prompt-modal-title">正向提示词 (Positive)</h2>
+          <span class="meta-pill tabular-nums" id="prompt-modal-count">0 字</span>
+        </div>
+        <div class="prompt-editor-head-actions">
+          <button type="button" id="btn-prompt-modal-polish" class="lg-tinted lg-capsule prompt-polish-btn is-hidden" aria-label="AI 润色提示词" title="使用 AI 润色当前提示词">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M12 3l1.9 5.1L19 10l-5.1 1.9L12 17l-1.9-5.1L5 10l5.1-1.9L12 3z"/>
+              <path d="M19 3l.7 1.8L21.5 5.5l-1.8.7L19 8l-.7-1.8L16.5 5.5l1.8-.7L19 3z"/>
+            </svg>
+            <span id="btn-prompt-modal-polish-label">AI 润色</span>
+          </button>
+          <button type="button" id="btn-prompt-modal-close" class="icon-btn" aria-label="关闭提示词编辑器">
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+              <line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/>
+            </svg>
+          </button>
+        </div>
+      </div>
+      <textarea id="prompt-modal-textarea" class="well-textarea prompt-editor-textarea" placeholder="在此查看或编辑完整提示词..."></textarea>
+      <div class="prompt-editor-footer">
+        <span class="hint-line">修改实时同步 · Esc 关闭 · Ctrl+Enter 生成</span>
+        <div class="prompt-editor-actions">
+          <button type="button" id="btn-prompt-modal-copy" class="solid-action-btn">复制</button>
+          <button type="button" id="btn-prompt-modal-clear" class="solid-danger-btn">清空</button>
+          <button type="button" id="btn-prompt-modal-done" class="lg-tinted lg-capsule prompt-done-btn">完成</button>
+        </div>
       </div>
     </div>
   </div>

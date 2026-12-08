@@ -87,6 +87,12 @@ namespace cMOSS.Installer.Setup
                 state.SelectedBackend = env.RecommendedBackend;
                 state.ModelMode = ModelConfigMode.ManualPaths;
                 state.ManualLoraDir = ""; // Verify Requirement 4 default fallback
+                state.RamUnique = false;
+                state.AiPolishEnabled = false;
+                if (new CmossConfig().AiPolishEnabled)
+                {
+                    throw new InvalidOperationException("CmossConfig default AiPolishEnabled must be false");
+                }
 
                 InstallManifest manifest = PayloadInstaller.InstallCore(
                     state,
@@ -102,16 +108,61 @@ namespace cMOSS.Installer.Setup
                 if (!File.Exists(uninstExe)) throw new FileNotFoundException("Uninstall.exe missing", uninstExe);
                 if (!File.Exists(iniPath)) throw new FileNotFoundException("config.ini missing", iniPath);
 
-                // 4. Verify config.ini contents & Requirement 4 lora_dir fallback
+                // 4. Verify config.ini contents & Requirement 4 lora_dir fallback & AI Polish defaults
                 CmossConfig parsedCfg = ConfigIniWriter.ReadIfExists(iniPath);
                 if (parsedCfg.RamUnique)
                 {
                     throw new InvalidOperationException("Expected default ram_unique=false in generated config.ini");
                 }
+                if (parsedCfg.AiPolishEnabled)
+                {
+                    throw new InvalidOperationException("Expected default ai_polish.enabled=false in generated config.ini");
+                }
                 string expectedLora = Path.Combine(installDir, "models", "loras");
                 if (!string.Equals(parsedCfg.LoraDir, expectedLora, StringComparison.OrdinalIgnoreCase))
                 {
                     throw new InvalidOperationException("lora_dir mismatch: " + parsedCfg.LoraDir + " != " + expectedLora);
+                }
+
+                // 4b. Verify OpenAiPolishTester strict CoT filtering & URL normalization & INI round-trip
+                if (OpenAiPolishTester.NormalizeChatCompletionsUrl("https://api.openai.com/v1/") != "https://api.openai.com/v1/chat/completions")
+                    throw new InvalidOperationException("URL normalization failed for /v1/");
+                if (OpenAiPolishTester.NormalizeChatCompletionsUrl("http://127.0.0.1:11434") != "http://127.0.0.1:11434/v1/chat/completions")
+                    throw new InvalidOperationException("URL normalization failed for root URL");
+                if (OpenAiPolishTester.StripThinkingStrict("<think>internal</think>Final \"prompt\"\nline 2") != "Final \"prompt\"\nline 2")
+                    throw new InvalidOperationException("StripThinkingStrict failed on paired <think>");
+                if (OpenAiPolishTester.StripThinkingStrict("<|channel>thought\nreasoning\n<channel|>OK") != "OK")
+                    throw new InvalidOperationException("StripThinkingStrict failed on Gemma 4 channel");
+                if (OpenAiPolishTester.StripThinkingStrict("orphan reasoning</think>\nClean") != "Clean")
+                    throw new InvalidOperationException("StripThinkingStrict failed on orphaned </think>");
+                if (OpenAiPolishTester.StripThinkingStrict("Clean<thought>unclosed") != "Clean")
+                    throw new InvalidOperationException("StripThinkingStrict failed on unclosed <thought>");
+
+                parsedCfg.AiPolishEnabled = true;
+                parsedCfg.AiPolishApiUrl = "http://127.0.0.1:11434/v1";
+                parsedCfg.AiPolishApiKey = "";
+                parsedCfg.AiPolishModel = "qwen3.5:27b";
+                parsedCfg.AiPolishReasoningEffort = "low";
+                parsedCfg.AiPolishPrompt = "Line 1 \"quoted\"\nLine 2 \\ slash";
+                ConfigIniWriter.Write(iniPath, parsedCfg);
+                CmossConfig roundTripAi = ConfigIniWriter.ReadIfExists(iniPath);
+                if (!roundTripAi.AiPolishEnabled ||
+                    roundTripAi.AiPolishApiUrl != "http://127.0.0.1:11434/v1" ||
+                    roundTripAi.AiPolishApiKey != "" ||
+                    roundTripAi.AiPolishModel != "qwen3.5:27b" ||
+                    roundTripAi.AiPolishReasoningEffort != "low" ||
+                    roundTripAi.AiPolishPrompt != "Line 1 \"quoted\"\nLine 2 \\ slash")
+                {
+                    throw new InvalidOperationException("AI Polish config.ini round-trip mismatch");
+                }
+
+                // 4c. Verify full merged MOSS-Image Skill default prompt survives INI round-trip byte-for-byte
+                roundTripAi.AiPolishPrompt = AiPolishDefaults.DefaultPrompt;
+                ConfigIniWriter.Write(iniPath, roundTripAi);
+                CmossConfig defaultSkillRoundTrip = ConfigIniWriter.ReadIfExists(iniPath);
+                if (defaultSkillRoundTrip.AiPolishPrompt != AiPolishDefaults.DefaultPrompt)
+                {
+                    throw new InvalidOperationException("Default merged MOSS-Image skill prompt round-trip mismatch");
                 }
 
                 // 5. Verify Junction safety (Create + sample.png + RemoveDirectoryLink must preserve outputs/sample.png)

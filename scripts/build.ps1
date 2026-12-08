@@ -385,7 +385,7 @@ try {
         $coreObjs += "$objDir/$objName"
     }
 
-    $serverLibs = "$libs icu.lib cabinet.lib shell32.lib ole32.lib ws2_32.lib user32.lib gdi32.lib"
+    $serverLibs = "$libs icu.lib cabinet.lib shell32.lib ole32.lib ws2_32.lib user32.lib gdi32.lib winhttp.lib"
     $coreObjArgs = ($coreObjs | ForEach-Object { "`"$_`"" }) -join ' '
 
     $serverCpp = @(
@@ -394,6 +394,7 @@ try {
         'src/server/model_registry.cpp',
         'src/server/mhtml_parser.cpp',
         'src/server/server_config.cpp',
+        'src/server/ai_polish_client.cpp',
         'src/server/gallery_store.cpp',
         'src/server/job_manager.cpp',
         'src/server/http_server.cpp',

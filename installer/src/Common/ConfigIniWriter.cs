@@ -24,6 +24,20 @@ namespace cMOSS.Installer.Common
 
         public string OutputDir = "outputs";
         public string WebDirOverride = "";
+
+        public bool AiPolishEnabled = false;
+        public string AiPolishApiUrl = "";
+        public string AiPolishApiKey = "";
+        public string AiPolishModel = "";
+        public string AiPolishReasoningEffort = "auto";
+        public int AiPolishMaxContextTokens = 8192;
+        public int AiPolishMaxTokens = 2048;
+        public double AiPolishTemperature = 0.7;
+        public double AiPolishTopP = 0.95;
+        public double AiPolishPresencePenalty = 0.0;
+        public double AiPolishFrequencyPenalty = 0.0;
+        public int AiPolishTimeoutSec = 120;
+        public string AiPolishPrompt = AiPolishDefaults.DefaultPrompt;
     }
 
     internal static class ConfigIniWriter
@@ -83,7 +97,36 @@ namespace cMOSS.Installer.Common
             sb.Append("# 【填目录路径】生成图像输出文件夹（可填绝对路径或相对于本配置文件的相对路径），示例: outputs 或 D:\\cMOSS\\outputs\n");
             sb.AppendFormat("output_dir = {0}\n", string.IsNullOrEmpty(cfg.OutputDir) ? "outputs" : cfg.OutputDir);
             sb.Append("# 【填目录路径，可选】前端静态资源覆盖文件夹（开发调试用，留空则使用内嵌资源）\n");
-            sb.AppendFormat("web_dir_override = {0}\n", cfg.WebDirOverride ?? "");
+            sb.AppendFormat("web_dir_override = {0}\n\n", cfg.WebDirOverride ?? "");
+
+            sb.Append("[ai_polish]\n");
+            sb.Append("# 是否启用 AI 润色提示词功能（true / false，默认 false）\n");
+            sb.AppendFormat("enabled = {0}\n", cfg.AiPolishEnabled ? "true" : "false");
+            sb.Append("# OpenAI 兼容接口地址（可填基地址如 https://api.openai.com/v1 或完整 /chat/completions 地址）\n");
+            sb.AppendFormat("api_url = {0}\n", cfg.AiPolishApiUrl ?? "");
+            sb.Append("# API Key（本地模型如 Ollama/vLLM/LM Studio 可留空）\n");
+            sb.AppendFormat("api_key = {0}\n", cfg.AiPolishApiKey ?? "");
+            sb.Append("# 模型 ID（如 gpt-4o-mini、deepseek-chat、qwen3.5-27b 等）\n");
+            sb.AppendFormat("model = {0}\n", cfg.AiPolishModel ?? "");
+            sb.Append("# 思考等级（auto / none / minimal / low / medium / high，auto 表示不传该字段）\n");
+            sb.AppendFormat("reasoning_effort = {0}\n", string.IsNullOrWhiteSpace(cfg.AiPolishReasoningEffort) ? "auto" : cfg.AiPolishReasoningEffort.Trim().ToLowerInvariant());
+            sb.Append("# 上下文长度上限（tokens，0 = 不限制）\n");
+            sb.AppendFormat("max_context_tokens = {0}\n", Math.Max(0, cfg.AiPolishMaxContextTokens));
+            sb.Append("# 最大输出 Token 数\n");
+            sb.AppendFormat("max_tokens = {0}\n", Math.Max(1, cfg.AiPolishMaxTokens));
+            sb.Append("# 采样温度（0.0 - 2.0）\n");
+            sb.AppendFormat("temperature = {0}\n", cfg.AiPolishTemperature.ToString(System.Globalization.CultureInfo.InvariantCulture));
+            sb.Append("# 核采样 Top-P（0.0 - 1.0）\n");
+            sb.AppendFormat("top_p = {0}\n", cfg.AiPolishTopP.ToString(System.Globalization.CultureInfo.InvariantCulture));
+            sb.Append("# 存在惩罚（-2.0 - 2.0）\n");
+            sb.AppendFormat("presence_penalty = {0}\n", cfg.AiPolishPresencePenalty.ToString(System.Globalization.CultureInfo.InvariantCulture));
+            sb.Append("# 频率惩罚（-2.0 - 2.0）\n");
+            sb.AppendFormat("frequency_penalty = {0}\n", cfg.AiPolishFrequencyPenalty.ToString(System.Globalization.CultureInfo.InvariantCulture));
+            sb.Append("# 请求超时时间（秒，5 - 600）\n");
+            sb.AppendFormat("timeout_sec = {0}\n", Math.Max(5, Math.Min(600, cfg.AiPolishTimeoutSec)));
+            sb.Append("# 润色提示词模板（置于用户输入之前，非系统提示词；使用 \\n 表示换行）\n");
+            string polishPrompt = string.IsNullOrWhiteSpace(cfg.AiPolishPrompt) ? AiPolishDefaults.DefaultPrompt : cfg.AiPolishPrompt;
+            sb.AppendFormat("polish_prompt = {0}\n", EscapeIniMultiline(polishPrompt));
 
             File.WriteAllText(iniPath, sb.ToString(), new UTF8Encoding(false));
         }
@@ -106,7 +149,10 @@ namespace cMOSS.Installer.Common
                 int eq = line.IndexOf('=');
                 if (eq <= 0) continue;
                 string key = line.Substring(0, eq).Trim().ToLowerInvariant();
-                string val = line.Substring(eq + 1).Trim().Trim('"');
+                string rawVal = line.Substring(eq + 1).Trim();
+                string val = (section == "ai_polish" && key == "polish_prompt")
+                    ? UnescapeIniMultiline(rawVal)
+                    : rawVal.Trim('"');
 
                 if (section == "server")
                 {
@@ -152,8 +198,114 @@ namespace cMOSS.Installer.Common
                     if (key == "output_dir" && !string.IsNullOrEmpty(val)) cfg.OutputDir = val;
                     else if (key == "web_dir_override") cfg.WebDirOverride = val;
                 }
+                else if (section == "ai_polish")
+                {
+                    if (key == "enabled")
+                        cfg.AiPolishEnabled = val == "true" || val == "1" || val == "yes" || val == "on";
+                    else if (key == "api_url")
+                        cfg.AiPolishApiUrl = val;
+                    else if (key == "api_key")
+                        cfg.AiPolishApiKey = val;
+                    else if (key == "model")
+                        cfg.AiPolishModel = val;
+                    else if (key == "reasoning_effort")
+                    {
+                        string low = val.ToLowerInvariant();
+                        if (low == "off") low = "none";
+                        if (low == "auto" || low == "none" || low == "minimal" || low == "low" || low == "medium" || low == "high")
+                            cfg.AiPolishReasoningEffort = low;
+                    }
+                    else if (key == "max_context_tokens")
+                    {
+                        int v;
+                        if (int.TryParse(val, out v) && v >= 0) cfg.AiPolishMaxContextTokens = v;
+                    }
+                    else if (key == "max_tokens")
+                    {
+                        int v;
+                        if (int.TryParse(val, out v) && v >= 1) cfg.AiPolishMaxTokens = v;
+                    }
+                    else if (key == "temperature")
+                    {
+                        double v;
+                        if (double.TryParse(val, System.Globalization.NumberStyles.Any, System.Globalization.CultureInfo.InvariantCulture, out v) && v >= 0.0 && v <= 2.0)
+                            cfg.AiPolishTemperature = v;
+                    }
+                    else if (key == "top_p")
+                    {
+                        double v;
+                        if (double.TryParse(val, System.Globalization.NumberStyles.Any, System.Globalization.CultureInfo.InvariantCulture, out v) && v > 0.0 && v <= 1.0)
+                            cfg.AiPolishTopP = v;
+                    }
+                    else if (key == "presence_penalty")
+                    {
+                        double v;
+                        if (double.TryParse(val, System.Globalization.NumberStyles.Any, System.Globalization.CultureInfo.InvariantCulture, out v) && v >= -2.0 && v <= 2.0)
+                            cfg.AiPolishPresencePenalty = v;
+                    }
+                    else if (key == "frequency_penalty")
+                    {
+                        double v;
+                        if (double.TryParse(val, System.Globalization.NumberStyles.Any, System.Globalization.CultureInfo.InvariantCulture, out v) && v >= -2.0 && v <= 2.0)
+                            cfg.AiPolishFrequencyPenalty = v;
+                    }
+                    else if (key == "timeout_sec")
+                    {
+                        int v;
+                        if (int.TryParse(val, out v) && v >= 5 && v <= 600) cfg.AiPolishTimeoutSec = v;
+                    }
+                    else if (key == "polish_prompt" && !string.IsNullOrWhiteSpace(val))
+                    {
+                        cfg.AiPolishPrompt = val;
+                    }
+                }
             }
             return cfg;
+        }
+
+        private static string EscapeIniMultiline(string s)
+        {
+            if (string.IsNullOrEmpty(s)) return "\"\"";
+            StringBuilder sb = new StringBuilder(s.Length + 16);
+            sb.Append('"');
+            foreach (char c in s)
+            {
+                if (c == '\\') sb.Append("\\\\");
+                else if (c == '"') sb.Append("\\\"");
+                else if (c == '\n') sb.Append("\\n");
+                else if (c == '\t') sb.Append("\\t");
+                else if (c == '\r') continue;
+                else sb.Append(c);
+            }
+            sb.Append('"');
+            return sb.ToString();
+        }
+
+        private static string UnescapeIniMultiline(string raw)
+        {
+            string s = (raw ?? "").Trim();
+            if (string.IsNullOrEmpty(s)) return "";
+            if ((s.StartsWith("\"", StringComparison.Ordinal) && s.EndsWith("\"", StringComparison.Ordinal) && s.Length >= 2) ||
+                (s.StartsWith("'", StringComparison.Ordinal) && s.EndsWith("'", StringComparison.Ordinal) && s.Length >= 2))
+            {
+                s = s.Substring(1, s.Length - 2);
+            }
+            StringBuilder sb = new StringBuilder(s.Length);
+            for (int i = 0; i < s.Length; i++)
+            {
+                if (s[i] == '\\' && i + 1 < s.Length)
+                {
+                    char nxt = s[i + 1];
+                    if (nxt == 'n') { sb.Append('\n'); i++; continue; }
+                    if (nxt == 'r') { i++; continue; }
+                    if (nxt == 't') { sb.Append('\t'); i++; continue; }
+                    if (nxt == '\\') { sb.Append('\\'); i++; continue; }
+                    if (nxt == '"') { sb.Append('"'); i++; continue; }
+                    if (nxt == '\'') { sb.Append('\''); i++; continue; }
+                }
+                sb.Append(s[i]);
+            }
+            return sb.ToString();
         }
 
         public static int ScanModelCount(string dir, params string[] extensions)

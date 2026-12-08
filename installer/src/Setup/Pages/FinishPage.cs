@@ -86,16 +86,22 @@ namespace cMOSS.Installer.Setup.Pages
                 ? state.Manifest.PicturesLinkPath
                 : "未创建";
 
+            string aiStatus = cfg.AiPolishEnabled
+                ? string.Format("已启用 ({0})", string.IsNullOrWhiteSpace(cfg.AiPolishModel) ? "未指定模型" : cfg.AiPolishModel)
+                : "未启用";
+
             _summaryText.Text = string.Format(
                 "• 安装位置: {0}\n" +
                 "• 计算后端: {1}\n" +
                 "• 服务地址: {2} (开机自启: {3})\n" +
-                "• 图片输出软链接: {4}\n" +
-                "• 模型状态: DiT ({5}) / TE ({6}) / VAE ({7})",
+                "• AI 提示词润色: {4}\n" +
+                "• 图片输出软链接: {5}\n" +
+                "• 模型状态: DiT ({6}) / TE ({7}) / VAE ({8})",
                 state.InstallDir,
                 state.SelectedBackend,
                 url,
                 state.AutoStartOnBoot ? "已启用" : "未启用",
+                aiStatus,
                 picLink,
                 ditCount > 0 ? "就绪" : "缺失",
                 teCount > 0 ? "就绪" : "缺失",

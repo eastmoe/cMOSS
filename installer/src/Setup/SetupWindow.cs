@@ -14,6 +14,12 @@ namespace cMOSS.Installer.Setup
     internal sealed class SetupWindow : Window, IWizardHost
     {
         private readonly SetupState _state;
+        private readonly IWizardPage _welcomePage;
+        private readonly IWizardPage _installingPage;
+        private readonly IWizardPage _modelModePage;
+        private readonly IWizardPage _aiPolishConfigPage;
+        private readonly IWizardPage _aiPolishPromptPage;
+        private readonly IWizardPage _finishPage;
         private readonly List<IWizardPage> _allPages;
         private readonly List<IWizardPage> _activePages = new List<IWizardPage>();
         private readonly StackPanel _sidebar;
@@ -53,19 +59,28 @@ namespace cMOSS.Installer.Setup
             FluentTheme.ApplyPalette(Resources, _state.IsDarkTheme);
             FluentTheme.EnsureStyles(Resources);
 
+            _welcomePage = new WelcomePage();
+            _installingPage = new InstallingPage();
+            _modelModePage = new ModelModePage();
+            _aiPolishConfigPage = new AiPolishConfigPage();
+            _aiPolishPromptPage = new AiPolishPromptPage();
+            _finishPage = new FinishPage();
+
             _allPages = new List<IWizardPage>
             {
-                new WelcomePage(),
+                _welcomePage,
                 new LicensePage(),
                 new EnvCheckPage(),
                 new InstallDirPage(),
                 new ComponentPage(),
-                new InstallingPage(),
-                new ModelModePage(),
+                _installingPage,
+                _modelModePage,
                 new ModelDetailPage(),
                 new NetworkConfigPage(),
+                _aiPolishConfigPage,
+                _aiPolishPromptPage,
                 new ShortcutPage(),
-                new FinishPage()
+                _finishPage
             };
 
             // Body: Position-varying illustration sidebar + step rail + Content Layer
@@ -248,17 +263,35 @@ namespace cMOSS.Installer.Setup
 
         private void RebuildActiveWorkflow()
         {
+            IWizardPage currentPage = (_currentIndex >= 0 && _currentIndex < _activePages.Count)
+                ? _activePages[_currentIndex]
+                : null;
+
             _activePages.Clear();
             if (_state.HasValidExistingInstall && _state.WorkflowMode == InstallWorkflowMode.UpgradePreserveConfig)
             {
                 // Streamlined 3-step upgrade: Welcome -> Installing -> Finish
-                _activePages.Add(_allPages[0]);  // WelcomePage
-                _activePages.Add(_allPages[5]);  // InstallingPage
-                _activePages.Add(_allPages[10]); // FinishPage
+                _activePages.Add(_welcomePage);
+                _activePages.Add(_installingPage);
+                _activePages.Add(_finishPage);
             }
             else
             {
-                _activePages.AddRange(_allPages);
+                foreach (IWizardPage p in _allPages)
+                {
+                    if (p == _aiPolishPromptPage && !_state.AiPolishEnabled)
+                    {
+                        continue;
+                    }
+                    _activePages.Add(p);
+                }
+            }
+
+            if (currentPage != null)
+            {
+                int newIdx = _activePages.IndexOf(currentPage);
+                if (newIdx >= 0) _currentIndex = newIdx;
+                else if (_currentIndex >= _activePages.Count) _currentIndex = Math.Max(0, _activePages.Count - 1);
             }
 
             _sidebar.Children.Clear();
@@ -299,8 +332,8 @@ namespace cMOSS.Installer.Setup
                 Border navPill = new Border
                 {
                     CornerRadius = new CornerRadius(6),
-                    Height = 34,
-                    Margin = new Thickness(0, 0, 0, 4),
+                    Height = 30,
+                    Margin = new Thickness(0, 0, 0, 3),
                     ToolTip = string.Format("{0}. {1}", i + 1, _activePages[i].StepTitle),
                     Child = itemGrid
                 };
@@ -410,7 +443,8 @@ namespace cMOSS.Installer.Setup
 
             bool allowBack = page.CanGoBack && _currentIndex > 0;
             // Once core install succeeded, don't go back to InstallingPage or earlier
-            if (_state.CoreInstallSucceeded && _currentIndex == 6)
+            int modelModeIdx = _activePages.IndexOf(_modelModePage);
+            if (_state.CoreInstallSucceeded && modelModeIdx >= 0 && _currentIndex == modelModeIdx)
             {
                 allowBack = false;
             }
@@ -442,7 +476,8 @@ namespace cMOSS.Installer.Setup
         public void GoBack()
         {
             if (_currentIndex <= 0) return;
-            if (_state.CoreInstallSucceeded && _currentIndex <= 6) return;
+            int modelModeIdx = _activePages.IndexOf(_modelModePage);
+            if (_state.CoreInstallSucceeded && modelModeIdx >= 0 && _currentIndex <= modelModeIdx) return;
 
             IWizardPage page = _activePages[_currentIndex];
             int prevIdx = _currentIndex - 1;
@@ -481,9 +516,10 @@ namespace cMOSS.Installer.Setup
                 RefreshNavButtons();
             }
 
-            // 2) Verify full 11-step FreshInstall workflow
+            // 2) Verify FreshInstall workflow with AI Polish disabled (12 steps)
             _state.HasValidExistingInstall = false;
             _state.WorkflowMode = InstallWorkflowMode.FreshInstall;
+            _state.AiPolishEnabled = false;
             RebuildActiveWorkflow();
             for (int i = 0; i < _activePages.Count; i++)
             {
@@ -505,6 +541,24 @@ namespace cMOSS.Installer.Setup
                 }
                 _pageTitleText.Text = _activePages[i].PageTitle;
                 _pageSubtitleText.Text = _activePages[i].PageSubtitle;
+                UpdateSidebar();
+                RefreshNavButtons();
+            }
+
+            // 3) Verify FreshInstall workflow with AI Polish enabled (13 steps, includes AiPolishPromptPage)
+            _state.AiPolishEnabled = true;
+            RebuildActiveWorkflow();
+            if (!_activePages.Contains(_aiPolishPromptPage))
+            {
+                throw new InvalidOperationException("AiPolishPromptPage missing when AiPolishEnabled=true");
+            }
+            foreach (IWizardPage p in new IWizardPage[] { _aiPolishConfigPage, _aiPolishPromptPage })
+            {
+                _currentIndex = _activePages.IndexOf(p);
+                _pageHost.Content = p.View;
+                p.OnEnter(_state, this);
+                _pageTitleText.Text = p.PageTitle;
+                _pageSubtitleText.Text = p.PageSubtitle;
                 UpdateSidebar();
                 RefreshNavButtons();
             }

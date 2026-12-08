@@ -1,5 +1,6 @@
 #pragma once
 
+#include "cmoss/server/ai_polish_client.hpp"
 #include "cmoss/server/embedded_assets.hpp"
 #include "cmoss/server/gallery_store.hpp"
 #include "cmoss/server/job_manager.hpp"
@@ -18,6 +19,7 @@ struct SystemControlCallbacks {
     int port = 0;
     std::string config_path;
     bool auto_open = false;
+    AiPolishConfig ai_polish;
 };
 
 class HttpServer {

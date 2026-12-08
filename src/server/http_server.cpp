@@ -261,6 +261,10 @@ struct HttpServer::Impl {
             nlohmann::json body = registry.to_json();
             body["hardware"] = query_hardware_status(jobs.prompt_cache_entries(), jobs.cached_host_model_bytes());
             body["job"] = jobs.active_status_json();
+            body["ai_polish"] = {
+                {"enabled", sys_ctrl.ai_polish.enabled},
+                {"model", sys_ctrl.ai_polish.model}
+            };
             res.set_content(body.dump(), "application/json; charset=utf-8");
         });
 
@@ -283,6 +287,11 @@ struct HttpServer::Impl {
                         {"vae_dir", cfg.vae_dir},
                         {"lora_dir", cfg.lora_dir},
                         {"output_dir", cfg.output_dir}
+                    }},
+                    {"ai_polish", {
+                        {"enabled", sys_ctrl.ai_polish.enabled},
+                        {"model", sys_ctrl.ai_polish.model},
+                        {"reasoning_effort", sys_ctrl.ai_polish.reasoning_effort}
                     }}
                 }}
             };
@@ -296,6 +305,48 @@ struct HttpServer::Impl {
                 {"prompt_cache_entries", jobs.prompt_cache_entries()}
             };
             res.set_content(body.dump(), "application/json; charset=utf-8");
+        });
+
+        svr.Post("/api/ai/polish", [this](const httplib::Request& req, httplib::Response& res) {
+            if (!sys_ctrl.ai_polish.enabled) {
+                set_json_error(res, 400, "InvalidArgument", "AI 润色功能未启用");
+                return;
+            }
+            nlohmann::json j;
+            try {
+                j = nlohmann::json::parse(req.body);
+            } catch (const std::exception& e) {
+                set_json_error(res, 400, "ParseError", std::string("Invalid JSON: ") + e.what());
+                return;
+            }
+            if (!j.is_object()) {
+                set_json_error(res, 400, "InvalidArgument", "Request body must be a JSON object");
+                return;
+            }
+            const std::string prompt = j.value("prompt", std::string{});
+            const std::string field_type = j.value("field_type", std::string("positive"));
+            if (prompt.empty()) {
+                set_json_error(res, 400, "InvalidArgument", "待润色的提示词不能为空");
+                return;
+            }
+
+            auto result = polish_prompt_with_openai(sys_ctrl.ai_polish, prompt, field_type);
+            if (!result.ok()) {
+                const auto code = result.status().code();
+                int http_status = 502;
+                if (code == ErrorCode::InvalidArgument) http_status = 400;
+                else if (code == ErrorCode::IoError) http_status = 504;
+                set_json_error(res, http_status, error_code_name(code), result.status().message());
+                return;
+            }
+
+            const auto& val = result.value();
+            nlohmann::json out = {
+                {"polished_prompt", val.polished_prompt},
+                {"model", val.model},
+                {"elapsed_ms", val.elapsed_ms}
+            };
+            res.set_content(out.dump(), "application/json; charset=utf-8");
         });
 
         svr.Post("/api/system/restart", [this](const httplib::Request&, httplib::Response& res) {

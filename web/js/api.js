@@ -39,6 +39,25 @@ export async function shutdownServer() {
   return data;
 }
 
+export async function polishPrompt({ prompt, field_type = 'positive' }, signal) {
+  const res = await fetch('/api/ai/polish', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ prompt, field_type }),
+    signal,
+  });
+  let data = {};
+  try {
+    data = await res.json();
+  } catch {
+    // Ignore non-JSON body
+  }
+  if (!res.ok) {
+    throw new Error(data.message || `AI 润色失败 (${res.status})`);
+  }
+  return data;
+}
+
 export async function submitGeneration(payload) {
   const res = await fetch('/api/generate', {
     method: 'POST',

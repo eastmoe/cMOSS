@@ -372,6 +372,7 @@ int main() {
     sys_ctrl.port = port;
     sys_ctrl.config_path = srv_cfg.config_path;
     sys_ctrl.auto_open = auto_open;
+    sys_ctrl.ai_polish = srv_cfg.ai_polish;
     sys_ctrl.on_restart = [&]() {
         g_restart_requested.store(true);
         g_stop_requested.store(true);
@@ -400,6 +401,7 @@ int main() {
                << "  VAE Models:  " << registry.vae_count() << " (" << paths.vae_dir << ")\n"
                << "  LoRA Models: " << registry.lora_count() << " (" << paths.lora_dir << ")\n"
                << "  Outputs Dir: " << paths.output_dir << "\n"
+               << "  AI Polish:   " << (srv_cfg.ai_polish.enabled ? ("Enabled (" + srv_cfg.ai_polish.model + ")") : "Disabled") << "\n"
                << "====================================================";
         cmoss::Logger::instance().log_raw(banner.str());
     }

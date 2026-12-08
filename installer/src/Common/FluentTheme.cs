@@ -443,6 +443,94 @@ namespace cMOSS.Installer.Common
     </Setter.Value>
   </Setter>
 </Style>");
+
+            res["FluentComboBoxStyle"] = ParseStyle(@"
+<Style xmlns='http://schemas.microsoft.com/winfx/2006/xaml/presentation'
+       xmlns:x='http://schemas.microsoft.com/winfx/2006/xaml'
+       TargetType='ComboBox'>
+  <Setter Property='Background' Value='{DynamicResource InputFillBrush}'/>
+  <Setter Property='Foreground' Value='{DynamicResource TextPrimaryBrush}'/>
+  <Setter Property='BorderBrush' Value='{DynamicResource ControlBorderBrush}'/>
+  <Setter Property='BorderThickness' Value='1'/>
+  <Setter Property='Padding' Value='10,6'/>
+  <Setter Property='FontSize' Value='13'/>
+  <Setter Property='Cursor' Value='Hand'/>
+  <Setter Property='SnapsToDevicePixels' Value='True'/>
+  <Setter Property='ItemContainerStyle'>
+    <Setter.Value>
+      <Style TargetType='ComboBoxItem'>
+        <Setter Property='Foreground' Value='{DynamicResource TextPrimaryBrush}'/>
+        <Setter Property='Background' Value='Transparent'/>
+        <Setter Property='Padding' Value='10,6'/>
+        <Setter Property='Cursor' Value='Hand'/>
+        <Setter Property='Template'>
+          <Setter.Value>
+            <ControlTemplate TargetType='ComboBoxItem'>
+              <Border x:Name='ItemBd' Background='{TemplateBinding Background}' Padding='{TemplateBinding Padding}' CornerRadius='4' Margin='3,1'>
+                <ContentPresenter/>
+              </Border>
+              <ControlTemplate.Triggers>
+                <Trigger Property='IsHighlighted' Value='True'>
+                  <Setter TargetName='ItemBd' Property='Background' Value='{DynamicResource SubtleHoverBrush}'/>
+                </Trigger>
+                <Trigger Property='IsSelected' Value='True'>
+                  <Setter TargetName='ItemBd' Property='Background' Value='{DynamicResource AccentTintBrush}'/>
+                </Trigger>
+              </ControlTemplate.Triggers>
+            </ControlTemplate>
+          </Setter.Value>
+        </Setter>
+      </Style>
+    </Setter.Value>
+  </Setter>
+  <Setter Property='Template'>
+    <Setter.Value>
+      <ControlTemplate TargetType='ComboBox'>
+        <Grid>
+          <ToggleButton x:Name='ToggleButton' Focusable='False'
+                        IsChecked='{Binding IsDropDownOpen, Mode=TwoWay, RelativeSource={RelativeSource TemplatedParent}}'
+                        ClickMode='Press' Background='{TemplateBinding Background}'
+                        BorderBrush='{TemplateBinding BorderBrush}' BorderThickness='{TemplateBinding BorderThickness}'>
+            <ToggleButton.Template>
+              <ControlTemplate TargetType='ToggleButton'>
+                <Border x:Name='Bd' Background='{TemplateBinding Background}' BorderBrush='{TemplateBinding BorderBrush}'
+                        BorderThickness='{TemplateBinding BorderThickness}' CornerRadius='6'>
+                  <Grid>
+                    <Grid.ColumnDefinitions>
+                      <ColumnDefinition Width='*'/>
+                      <ColumnDefinition Width='28'/>
+                    </Grid.ColumnDefinitions>
+                    <Path Grid.Column='1' Data='M 0,0 L 4.5,4.5 L 9,0' Stroke='{DynamicResource TextSecondaryBrush}'
+                          StrokeThickness='1.6' StrokeStartLineCap='Round' StrokeEndLineCap='Round' StrokeLineJoin='Round'
+                          HorizontalAlignment='Center' VerticalAlignment='Center'/>
+                  </Grid>
+                </Border>
+                <ControlTemplate.Triggers>
+                  <Trigger Property='IsMouseOver' Value='True'>
+                    <Setter TargetName='Bd' Property='Background' Value='{DynamicResource ControlHoverFillBrush}'/>
+                  </Trigger>
+                </ControlTemplate.Triggers>
+              </ControlTemplate>
+            </ToggleButton.Template>
+          </ToggleButton>
+          <ContentPresenter IsHitTestVisible='False' Content='{TemplateBinding SelectionBoxItem}'
+                            ContentTemplate='{TemplateBinding SelectionBoxItemTemplate}'
+                            Margin='10,6,28,6' VerticalAlignment='Center' HorizontalAlignment='Left'/>
+          <Popup x:Name='Popup' Placement='Bottom' IsOpen='{TemplateBinding IsDropDownOpen}' AllowsTransparency='True'
+                 Focusable='False' PopupAnimation='Slide'>
+            <Border MinWidth='{TemplateBinding ActualWidth}' MaxHeight='240' Margin='0,3,0,0'
+                    Background='{DynamicResource CardSurfaceBrush}' BorderBrush='{DynamicResource CardBorderBrush}'
+                    BorderThickness='1' CornerRadius='6' Padding='0,3'>
+              <ScrollViewer SnapsToDevicePixels='True'>
+                <StackPanel IsItemsHost='True' KeyboardNavigation.DirectionalNavigation='Contained'/>
+              </ScrollViewer>
+            </Border>
+          </Popup>
+        </Grid>
+      </ControlTemplate>
+    </Setter.Value>
+  </Setter>
+</Style>");
         }
 
         private static Style ParseStyle(string xaml)

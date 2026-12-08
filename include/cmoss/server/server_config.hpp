@@ -1,6 +1,7 @@
 #pragma once
 
 #include "cmoss/core/status.hpp"
+#include "cmoss/server/ai_polish_client.hpp"
 #include "cmoss/server/model_registry.hpp"
 
 #include <string>
@@ -16,6 +17,7 @@ struct ServerConfig {
     bool ram_unique = false;
     double vram_budget_gb = 0.0;
     ServerPathsConfig paths;
+    AiPolishConfig ai_polish;
 };
 
 // Loads configuration from `ini_path` if it exists; otherwise generates a

@@ -66,6 +66,12 @@ export const state = {
   },
   hardware: null,
 
+  aiPolish: {
+    enabled: false,
+    model: '',
+    reasoning_effort: 'auto',
+  },
+
   params: {
     dit_model: '',
     te_model: '',

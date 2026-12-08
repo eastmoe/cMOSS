@@ -64,6 +64,21 @@ namespace cMOSS.Installer.Setup
         public bool CreateStartMenuShortcut { get; set; }
         public bool CreatePicturesLink { get; set; }
 
+        // AI Polish config
+        public bool AiPolishEnabled { get; set; }
+        public string AiPolishApiUrl { get; set; }
+        public string AiPolishApiKey { get; set; }
+        public string AiPolishModel { get; set; }
+        public string AiPolishReasoningEffort { get; set; }
+        public int AiPolishMaxContextTokens { get; set; }
+        public int AiPolishMaxTokens { get; set; }
+        public double AiPolishTemperature { get; set; }
+        public double AiPolishTopP { get; set; }
+        public double AiPolishPresencePenalty { get; set; }
+        public double AiPolishFrequencyPenalty { get; set; }
+        public int AiPolishTimeoutSec { get; set; }
+        public string AiPolishPrompt { get; set; }
+
         public InstallManifest Manifest { get; set; }
 
         public SetupState()
@@ -90,6 +105,20 @@ namespace cMOSS.Installer.Setup
             CreateDesktopShortcut = true;
             CreateStartMenuShortcut = true;
             CreatePicturesLink = true;
+
+            AiPolishEnabled = false;
+            AiPolishApiUrl = "";
+            AiPolishApiKey = "";
+            AiPolishModel = "";
+            AiPolishReasoningEffort = "auto";
+            AiPolishMaxContextTokens = 8192;
+            AiPolishMaxTokens = 2048;
+            AiPolishTemperature = 0.7;
+            AiPolishTopP = 0.95;
+            AiPolishPresencePenalty = 0.0;
+            AiPolishFrequencyPenalty = 0.0;
+            AiPolishTimeoutSec = 120;
+            AiPolishPrompt = AiPolishDefaults.DefaultPrompt;
 
             // Validate existing install (Registry or default directory fallback)
             string candidateDir = (ExistingInstall != null && !string.IsNullOrEmpty(ExistingInstall.InstallDir))
@@ -140,6 +169,20 @@ namespace cMOSS.Installer.Setup
                     ManualTePath = !string.IsNullOrEmpty(oldCfg.DefaultTePath) ? oldCfg.DefaultTePath : oldCfg.TeDir;
                     ManualVaePath = !string.IsNullOrEmpty(oldCfg.DefaultVaePath) ? oldCfg.DefaultVaePath : oldCfg.VaeDir;
                     ManualLoraDir = oldCfg.LoraDir;
+
+                    AiPolishEnabled = oldCfg.AiPolishEnabled;
+                    AiPolishApiUrl = oldCfg.AiPolishApiUrl ?? "";
+                    AiPolishApiKey = oldCfg.AiPolishApiKey ?? "";
+                    AiPolishModel = oldCfg.AiPolishModel ?? "";
+                    AiPolishReasoningEffort = string.IsNullOrWhiteSpace(oldCfg.AiPolishReasoningEffort) ? "auto" : oldCfg.AiPolishReasoningEffort;
+                    AiPolishMaxContextTokens = oldCfg.AiPolishMaxContextTokens;
+                    AiPolishMaxTokens = oldCfg.AiPolishMaxTokens;
+                    AiPolishTemperature = oldCfg.AiPolishTemperature;
+                    AiPolishTopP = oldCfg.AiPolishTopP;
+                    AiPolishPresencePenalty = oldCfg.AiPolishPresencePenalty;
+                    AiPolishFrequencyPenalty = oldCfg.AiPolishFrequencyPenalty;
+                    AiPolishTimeoutSec = oldCfg.AiPolishTimeoutSec;
+                    AiPolishPrompt = string.IsNullOrWhiteSpace(oldCfg.AiPolishPrompt) ? AiPolishDefaults.DefaultPrompt : oldCfg.AiPolishPrompt;
                 }
 
                 if (oldManifest != null)
@@ -214,7 +257,20 @@ namespace cMOSS.Installer.Setup
                 DitDir = defaultDitDir,
                 TeDir = defaultTeDir,
                 VaeDir = defaultVaeDir,
-                LoraDir = defaultLoraDir
+                LoraDir = defaultLoraDir,
+                AiPolishEnabled = AiPolishEnabled,
+                AiPolishApiUrl = (AiPolishApiUrl ?? "").Trim(),
+                AiPolishApiKey = (AiPolishApiKey ?? "").Trim(),
+                AiPolishModel = (AiPolishModel ?? "").Trim(),
+                AiPolishReasoningEffort = string.IsNullOrWhiteSpace(AiPolishReasoningEffort) ? "auto" : AiPolishReasoningEffort.Trim().ToLowerInvariant(),
+                AiPolishMaxContextTokens = Math.Max(0, AiPolishMaxContextTokens),
+                AiPolishMaxTokens = Math.Max(1, AiPolishMaxTokens),
+                AiPolishTemperature = AiPolishTemperature,
+                AiPolishTopP = AiPolishTopP,
+                AiPolishPresencePenalty = AiPolishPresencePenalty,
+                AiPolishFrequencyPenalty = AiPolishFrequencyPenalty,
+                AiPolishTimeoutSec = Math.Max(5, Math.Min(600, AiPolishTimeoutSec)),
+                AiPolishPrompt = string.IsNullOrWhiteSpace(AiPolishPrompt) ? AiPolishDefaults.DefaultPrompt : AiPolishPrompt
             };
 
             if (ModelMode == ModelConfigMode.ManualPaths)
