@@ -12,6 +12,7 @@ namespace cMOSS.Installer.Common
         DiT,
         TextEncoder,
         VAE,
+        EditLoRA,
         LoRA
     }
 
@@ -33,6 +34,7 @@ namespace cMOSS.Installer.Common
                     case ModelCategory.DiT: return "diffusion_models";
                     case ModelCategory.TextEncoder: return "text_encoders";
                     case ModelCategory.VAE: return "vae";
+                    case ModelCategory.EditLoRA: return "edit_loras";
                     case ModelCategory.LoRA: return "loras";
                     default: return "";
                 }
@@ -125,7 +127,13 @@ namespace cMOSS.Installer.Common
                                     if (lower.StartsWith("diffusion_models/")) cat = ModelCategory.DiT;
                                     else if (lower.StartsWith("text_encoders/")) cat = ModelCategory.TextEncoder;
                                     else if (lower.StartsWith("vae/")) cat = ModelCategory.VAE;
-                                    else if (lower.StartsWith("loras/")) cat = ModelCategory.LoRA;
+                                    else if (lower.StartsWith("loras/"))
+                                    {
+                                        string fnameLower = (name ?? "").ToLowerInvariant();
+                                        cat = fnameLower.StartsWith("moss_image_edit")
+                                            ? ModelCategory.EditLoRA
+                                            : ModelCategory.LoRA;
+                                    }
                                     else continue;
 
                                     res.Items.Add(new ModelCatalogItem
@@ -178,11 +186,11 @@ namespace cMOSS.Installer.Common
                 new ModelCatalogItem { RepoPath = "text_encoders/qwen3.5_9b_int8_convrot.safetensors", FileName = "qwen3.5_9b_int8_convrot.safetensors", Category = ModelCategory.TextEncoder, SizeBytes = 9748121532L, Description = DescribeModel("qwen3.5_9b_int8_convrot.safetensors") },
                 new ModelCatalogItem { RepoPath = "text_encoders/qwen3.5_9b_bf16.safetensors", FileName = "qwen3.5_9b_bf16.safetensors", Category = ModelCategory.TextEncoder, SizeBytes = 19306312328L, Description = DescribeModel("qwen3.5_9b_bf16.safetensors") },
 
-                new ModelCatalogItem { RepoPath = "vae/flux2-vae.safetensors", FileName = "flux2-vae.safetensors", Category = ModelCategory.VAE, SizeBytes = 336211292L, Description = DescribeModel("flux2-vae.safetensors") },
                 new ModelCatalogItem { RepoPath = "vae/flux2-vae_small.safetensors", FileName = "flux2-vae_small.safetensors", Category = ModelCategory.VAE, SizeBytes = 249521340L, Description = DescribeModel("flux2-vae_small.safetensors") },
+                new ModelCatalogItem { RepoPath = "vae/flux2-vae.safetensors", FileName = "flux2-vae.safetensors", Category = ModelCategory.VAE, SizeBytes = 336211292L, Description = DescribeModel("flux2-vae.safetensors") },
 
                 new ModelCatalogItem { RepoPath = "loras/moss_image_color_depth_control.safetensors", FileName = "moss_image_color_depth_control.safetensors", Category = ModelCategory.LoRA, SizeBytes = 313063368L, Description = DescribeModel("moss_image_color_depth_control.safetensors") },
-                new ModelCatalogItem { RepoPath = "loras/moss_image_edit_lora_rank_64_bf16.safetensors", FileName = "moss_image_edit_lora_rank_64_bf16.safetensors", Category = ModelCategory.LoRA, SizeBytes = 297382216L, Description = DescribeModel("moss_image_edit_lora_rank_64_bf16.safetensors") }
+                new ModelCatalogItem { RepoPath = "loras/moss_image_edit_lora_rank_64_bf16.safetensors", FileName = "moss_image_edit_lora_rank_64_bf16.safetensors", Category = ModelCategory.EditLoRA, SizeBytes = 297382216L, Description = DescribeModel("moss_image_edit_lora_rank_64_bf16.safetensors") }
             };
         }
 
@@ -196,11 +204,27 @@ namespace cMOSS.Installer.Common
             if (l == "qwen3.5_9b_w4a8_gptq.safetensors") return "W4A8 GPTQ 量化（推荐 8-12GB 显存）";
             if (l == "qwen3.5_9b_int8_convrot.safetensors") return "INT8 ConvRot 量化（均衡画质与显存）";
             if (l == "qwen3.5_9b_bf16.safetensors") return "全精度 BF16（需 20GB+ 显存/内存）";
-            if (l == "flux2-vae.safetensors") return "标准 FLUX.2 VAE（推荐）";
+            if (l == "flux2-vae.safetensors") return "标准 FLUX.2 VAE";
             if (l == "flux2-vae_small.safetensors") return "轻量 FLUX.2 VAE Small";
             if (l == "moss_image_color_depth_control.safetensors") return "色彩与深度控制 LoRA（可选）";
-            if (l == "moss_image_edit_lora_rank_64_bf16.safetensors") return "图像编辑 Rank-64 LoRA（可选）";
+            if (l == "moss_image_edit_lora_rank_64_bf16.safetensors") return "官方图像编辑 LoRA Rank-64（推荐，启用图片编辑功能）";
             return "";
+        }
+
+        public static ModelCatalogItem GetDefaultEditLoraItem(ModelCatalogResult catalog)
+        {
+            if (catalog != null && catalog.Items != null)
+            {
+                foreach (ModelCatalogItem item in catalog.Items)
+                {
+                    if (item.Category == ModelCategory.EditLoRA) return item;
+                }
+            }
+            foreach (ModelCatalogItem item in GetFallbackItems())
+            {
+                if (item.Category == ModelCategory.EditLoRA) return item;
+            }
+            return null;
         }
 
         private static void ApplyRecommendations(List<ModelCatalogItem> items, ulong vramBytes)
@@ -210,12 +234,13 @@ namespace cMOSS.Installer.Common
             string recTe = (vramGb > 0 && vramGb <= 12.5)
                 ? "qwen3.5_9b_w4a8_gptq.safetensors"
                 : "qwen3.5_9b_int8_convrot.safetensors";
-            string recVae = "flux2-vae.safetensors";
+            string recVae = "flux2-vae_small.safetensors";
+            string recEditLora = "moss_image_edit_lora_rank_64_bf16.safetensors";
 
             foreach (ModelCatalogItem item in items)
             {
                 string l = item.FileName.ToLowerInvariant();
-                item.IsRecommended = (l == recDit || l == recTe || l == recVae);
+                item.IsRecommended = (l == recDit || l == recTe || l == recVae || l == recEditLora);
             }
         }
     }

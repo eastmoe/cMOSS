@@ -6,6 +6,7 @@
 
 #include "cmoss/core/gpu_runtime.hpp"
 
+#include <atomic>
 #include <cstdint>
 #include <functional>
 #include <vector>
@@ -26,15 +27,15 @@ enum class DualCfgStyle {
 struct SamplingConfig {
     SamplerType sampler = SamplerType::Euler;
     SchedulerType scheduler = SchedulerType::Simple;
-    int steps = 20;
+    int steps = 50;
     uint64_t seed = 0;
 
-    float cfg_desc = 4.0f;
+    float cfg_desc = 3.0f;
     float cfg_qual = 1.0f;
     bool use_dual_cfg = false;
     DualCfgStyle dual_cfg_style = DualCfgStyle::Regular;
 
-    std::vector<int> skip_layers;
+    std::vector<int> skip_layers{22};
     float slg_start_percent = 0.0f;
     float slg_end_percent = 1.0f;
 
@@ -50,6 +51,8 @@ struct ConditioningSet {
     int64_t qual_len = 0;
     const float* neg = nullptr;
     int64_t neg_len = 0;
+    const std::vector<ReferenceLatent>* ref_latents = nullptr;
+    EditFormat edit_format = EditFormat::MossImageEdit;
 };
 
 using StepCallback = std::function<bool(int step, int total_steps, float sigma, const std::vector<float>& latent_nchw)>;
@@ -63,6 +66,8 @@ Status sample_flow_matching(
     VramArena& arena,
     std::vector<float>& out_latent_nchw,
     StepCallback callback = nullptr,
-    cudaStream_t stream = nullptr);
+    cudaStream_t stream = nullptr,
+    const std::atomic<bool>* cancel_flag = nullptr,
+    const std::function<Status()>& on_sampling_start = {});
 
 } // namespace cmoss

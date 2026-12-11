@@ -25,11 +25,23 @@ struct LoraSpec {
     float strength = 1.0f;
 };
 
+struct ReferenceImageInput {
+    std::vector<uint8_t> rgb8;
+    int width = 0;
+    int height = 0;
+};
+
 struct GenerateRequest {
     std::string text_encoder_path;
     std::string dit_path;
     std::string vae_path;
     std::vector<LoraSpec> loras;
+
+    std::string mode = "t2i";          // "t2i" | "edit"
+    std::string edit_purpose;          // "edit" | "reference" | "custom"
+    EditFormat edit_format = EditFormat::MossImageEdit;
+    LoraSpec edit_lora;
+    std::vector<ReferenceImageInput> ref_images;
 
     std::string positive_prompt;
     std::string quality_prompt;
@@ -71,13 +83,15 @@ struct GenerateResult {
 };
 
 enum class PipelineStage {
-    LoadingTextEncoder = 0,
+    EncodingReferenceImages = 0,
+    LoadingTextEncoder,
     EncodingPrompts,
     LoadingDiT,
     Sampling,
     LoadingVAE,
     DecodingVAE,
-    SavingImage
+    SavingImage,
+    PreparingReferenceCache
 };
 
 using StageCallback = std::function<bool(PipelineStage stage, const std::string& detail)>;
@@ -101,15 +115,17 @@ public:
 
 private:
     struct ResidentDiT {
-        ResidentDiT(VramArena&& arena, DiTOptions opts, std::string model_path, std::string model_revision)
+        ResidentDiT(VramArena&& arena, DiTOptions opts, std::string model_path, std::string model_revision, std::string lora_sig)
             : weights(std::move(arena)), model(opts), options(opts),
-              path(std::move(model_path)), revision(std::move(model_revision)) {}
+              path(std::move(model_path)), revision(std::move(model_revision)),
+              lora_signature(std::move(lora_sig)) {}
 
         VramArena weights;
         MossDiT model;
         DiTOptions options;
         std::string path;
         std::string revision;
+        std::string lora_signature;
     };
 
     PromptEmbeddingCache prompt_cache_;

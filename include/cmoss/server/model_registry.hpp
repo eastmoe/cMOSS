@@ -19,6 +19,8 @@ struct ServerPathsConfig {
     std::string vae_dir;
     std::string default_vae_path;
     std::string lora_dir;
+    std::string edit_lora_dir;
+    std::string default_edit_lora_path;
     std::string output_dir = "outputs";
     std::string web_dir_override;
 };
@@ -55,6 +57,28 @@ struct LoraItem {
     std::vector<LoraInfoFile> info_files;
 };
 
+struct EditLoraItem {
+    std::string id;
+    std::string name;
+    std::string display_name;
+    std::string folder;
+    std::string path;
+    std::string source;        // "default_file" | "edit_dir" | "lora_dir_builtin"
+    std::string category;      // "edit" | "reference" | "control" | "custom"
+    std::string edit_format;   // "moss_image_edit" | "ai_toolkit" | "ai_toolkit_no_kv"
+    float default_strength = 1.0f;
+    std::string prompt_hint;
+    uint64_t size_bytes = 0;
+    bool is_default = false;
+    bool has_preview = false;
+    std::string preview_path;
+    std::string preview_url;
+    bool has_info = false;
+    std::string info_type;
+    std::string info_url;
+    std::vector<LoraInfoFile> info_files;
+};
+
 struct ResolvedFile {
     std::string path;
     std::string mime_type;
@@ -79,6 +103,7 @@ public:
     std::string resolve_te_path(const std::string& id_or_path) const;
     std::string resolve_vae_path(const std::string& id_or_path) const;
     std::string resolve_lora_path(const std::string& id_or_path) const;
+    std::string resolve_edit_lora_path(const std::string& id_or_path, bool allow_regular_lora_fallback = false) const;
 
     Result<ResolvedFile> resolve_lora_preview(const std::string& id) const;
     Result<LoraInfoFile> resolve_lora_info(const std::string& id, const std::string& preferred_type = {}) const;
@@ -87,6 +112,7 @@ public:
     size_t te_count() const;
     size_t vae_count() const;
     size_t lora_count() const;
+    size_t edit_lora_count() const;
 
 private:
     ServerPathsConfig cfg_;
@@ -95,6 +121,7 @@ private:
     std::vector<ModelItem> tes_;
     std::vector<ModelItem> vaes_;
     std::vector<LoraItem> loras_;
+    std::vector<EditLoraItem> edit_loras_;
 };
 
 nlohmann::json query_hardware_status(size_t prompt_cache_entries, size_t cached_host_model_bytes);

@@ -385,7 +385,7 @@ try {
         $coreObjs += "$objDir/$objName"
     }
 
-    $serverLibs = "$libs icu.lib cabinet.lib shell32.lib ole32.lib ws2_32.lib user32.lib gdi32.lib winhttp.lib"
+    $serverLibs = "$libs icu.lib cabinet.lib shell32.lib ole32.lib windowscodecs.lib ws2_32.lib user32.lib gdi32.lib winhttp.lib"
     $coreObjArgs = ($coreObjs | ForEach-Object { "`"$_`"" }) -join ' '
 
     $serverCpp = @(

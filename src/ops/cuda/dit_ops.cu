@@ -216,7 +216,8 @@ __global__ void dit_bidirectional_flash_attn_kernel(
     const float* __restrict__ k,
     const float* __restrict__ v,
     float* __restrict__ out,
-    int64_t seq_len,
+    int64_t seq_q,
+    int64_t seq_kv,
     int num_heads,
     int head_dim) {
     constexpr int kWarpsPerBlock = 4;
@@ -232,7 +233,7 @@ __global__ void dit_bidirectional_flash_attn_kernel(
 
     const int dim = num_heads * head_dim;
     const float inv_sqrt_d = rsqrtf(static_cast<float>(head_dim));
-    const bool valid_q = (q_row < seq_len);
+    const bool valid_q = (q_row < seq_q);
 
     // Each lane holds 4 dimensions of q_row: lane, lane+32, lane+64, lane+96
     float q_reg[4] = {0.0f, 0.0f, 0.0f, 0.0f};
@@ -248,11 +249,11 @@ __global__ void dit_bidirectional_flash_attn_kernel(
     float l_i = 0.0f;
     float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
 
-    for (int64_t k_start = 0; k_start < seq_len; k_start += kTileBc) {
+    for (int64_t k_start = 0; k_start < seq_kv; k_start += kTileBc) {
         // Cooperatively load K and V tile [kTileBc, 128] with 128 threads
         for (int r = 0; r < kTileBc; ++r) {
             const int64_t k_row = k_start + r;
-            if (k_row < seq_len) {
+            if (k_row < seq_kv) {
                 const int64_t kv_base = k_row * dim + head * head_dim;
                 k_smem[r][threadIdx.x] = __float2half(k[kv_base + threadIdx.x]);
                 v_smem[r][threadIdx.x] = __float2half(v[kv_base + threadIdx.x]);
@@ -261,7 +262,7 @@ __global__ void dit_bidirectional_flash_attn_kernel(
         __syncthreads();
 
         if (valid_q) {
-            const int valid_bc = static_cast<int>(min(static_cast<int64_t>(kTileBc), seq_len - k_start));
+            const int valid_bc = static_cast<int>(min(static_cast<int64_t>(kTileBc), seq_kv - k_start));
             for (int r = 0; r < valid_bc; ++r) {
                 float dot = 0.0f;
                 #pragma unroll
@@ -484,18 +485,19 @@ Status dit_bidirectional_flash_attn_f32(
     const float* k_f32,
     const float* v_f32,
     float* out_f32,
-    int64_t seq_len,
+    int64_t seq_q,
+    int64_t seq_kv,
     int num_heads,
     int head_dim,
     cudaStream_t stream) {
-    if (seq_len <= 0) return Status::Ok();
+    if (seq_q <= 0 || seq_kv <= 0) return Status::Ok();
     if (head_dim != 128) {
         return Status::Error(ErrorCode::InvalidArgument, "dit_bidirectional_flash_attn_f32 requires head_dim == 128");
     }
     constexpr int kWarpsPerBlock = 4;
-    dim3 grid(static_cast<unsigned int>((seq_len + kWarpsPerBlock - 1) / kWarpsPerBlock), static_cast<unsigned int>(num_heads));
+    dim3 grid(static_cast<unsigned int>((seq_q + kWarpsPerBlock - 1) / kWarpsPerBlock), static_cast<unsigned int>(num_heads));
     dit_bidirectional_flash_attn_kernel<<<grid, kWarpsPerBlock * 32, 0, stream>>>(
-        q_f32, k_f32, v_f32, out_f32, seq_len, num_heads, head_dim);
+        q_f32, k_f32, v_f32, out_f32, seq_q, seq_kv, num_heads, head_dim);
     CMOSS_CHECK_CUDA(cudaGetLastError());
     return Status::Ok();
 }

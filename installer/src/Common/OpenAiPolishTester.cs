@@ -21,7 +21,7 @@ Honor an explicit request for a caption or Layout. Otherwise use a caption for o
 
 Preserve the user's subjects, counts, relationships, medium, style, exclusions and intended visible wording. Resolve ordinary creative gaps yourself without asking follow-up questions. Do not invent factual event logistics or specifications as if the user supplied them.
 
-Default to English for descriptive prose, following a requested output language when given. Preserve visible text verbatim in its original language, including punctuation, capitalization and requested line breaks. A quoted sentence in an instruction is not necessarily text to render: distinguish visible wording from reference material and constraints.
+IMPORTANT LANGUAGE RULE: Always write ALL descriptive prose (captions, scene/subject/appearance/lighting/style/typography descriptions, summary.caption, items[].caption, tags) strictly in English, even when the user's input is written in Chinese or another non-English language. MOSS-Image tends to render long Chinese descriptive prompts as literal printed text inside the image. Translate and expand non-English scene descriptions into natural English prose. Preserve Chinese or other non-English text ONLY when it is explicit visible wording meant to appear drawn inside the image (wrapped in double quotes ""..."" in a plain-text caption, or placed strictly inside the ""text"" field of a ""label"":""text"" item in a Layout JSON), verbatim including punctuation, capitalization and requested line breaks. A quoted sentence in an instruction is not necessarily text to render: distinguish visible wording from reference material and constraints.
 
 ## Develop the image
 
@@ -71,6 +71,7 @@ Read every visible string against the requested wording. Check that line breaks,
 ## Output Rules
 
 - Output ONLY the final MOSS-Image positive prompt directly, with no preamble, explanations, dimension notes, thinking text, or Markdown code fences.
+- Always keep all descriptive prose in English; never output a long all-Chinese descriptive prompt (only intended visible wording inside quotes or Layout ""text"" fields may be Chinese).
 - For captions, output plain text directly.
 - For Layout, output strictly one physical line of compact valid UTF-8 JSON with flat `items`, integer `abs_centralized` / `yxyx` boxes, escaped `\n` inside strings, and no `width`/`height` metadata.
 

@@ -44,6 +44,10 @@ std::string compose_polish_user_message(
     const std::string& user_input,
     const std::string& field_type = "positive");
 
+bool needs_english_prose_rewrite(
+    const std::string& prompt,
+    const std::string& field_type = "positive");
+
 Result<AiPolishResult> polish_prompt_with_openai(
     const AiPolishConfig& cfg,
     const std::string& user_input,

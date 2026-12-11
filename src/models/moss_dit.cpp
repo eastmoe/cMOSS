@@ -16,6 +16,20 @@ namespace cmoss {
 namespace {
 
 constexpr int64_t kMaxLinearChunk = 8192;
+constexpr int kLayersPerCancelCheckpoint = 4;
+
+Status check_dit_cancel(const std::atomic<bool>* cancel_flag) {
+    if (cancel_flag && cancel_flag->load(std::memory_order_relaxed)) {
+        return Status::Error(ErrorCode::Cancelled, "DiT inference cancelled");
+    }
+    return Status::Ok();
+}
+
+Status wait_for_dit_checkpoint(const std::atomic<bool>* cancel_flag, cudaStream_t stream) {
+    // Bound queued GPU work before reusing the arena on cancellation.
+    CMOSS_CHECK_CUDA(cudaStreamSynchronize(stream));
+    return check_dit_cancel(cancel_flag);
+}
 
 struct DiTTensor {
     const uint8_t* data = nullptr;
@@ -69,9 +83,21 @@ void build_timestep_embedding_256(float sigma, std::vector<float>& out_256) {
     }
 }
 
-void build_moss_4d_pos_ids(int64_t H_lat, int64_t W_lat, int64_t text_len, std::vector<float>& pos_ids) {
+void build_moss_4d_pos_ids(
+    int64_t H_lat,
+    int64_t W_lat,
+    int64_t text_len,
+    std::vector<float>& pos_ids,
+    const std::vector<ReferenceLatent>* refs_no_kv = nullptr,
+    EditFormat format = EditFormat::MossImageEdit) {
     const int64_t img_len = H_lat * W_lat;
-    const int64_t S = img_len + text_len;
+    int64_t ref_len = 0;
+    if (refs_no_kv) {
+        for (const auto& r : *refs_no_kv) {
+            ref_len += r.H_lat * r.W_lat;
+        }
+    }
+    const int64_t S = img_len + text_len + ref_len;
     pos_ids.assign(static_cast<size_t>(S) * 4, 0.0f);
 
     const float h_center = static_cast<float>(H_lat - 1) * 0.5f;
@@ -94,6 +120,56 @@ void build_moss_4d_pos_ids(int64_t H_lat, int64_t W_lat, int64_t text_len, std::
         pos_ids[static_cast<size_t>(idx) * 4 + 2] = 0.0f;
         pos_ids[static_cast<size_t>(idx) * 4 + 3] = 0.0f;
     }
+    if (refs_no_kv && ref_len > 0) {
+        int64_t off = img_len + text_len;
+        const float f_ref = (format == EditFormat::MossImageEdit) ? 0.0f : static_cast<float>(text_len);
+        for (size_t ri = 0; ri < refs_no_kv->size(); ++ri) {
+            const auto& r = (*refs_no_kv)[ri];
+            const float rh_center = static_cast<float>(r.H_lat - 1) * 0.5f;
+            const float rw_center = static_cast<float>(r.W_lat - 1) * 0.5f;
+            const float r_axis = static_cast<float>(ri + 1);
+            for (int64_t rh = 0; rh < r.H_lat; ++rh) {
+                for (int64_t rw = 0; rw < r.W_lat; ++rw) {
+                    const int64_t idx = off + rh * r.W_lat + rw;
+                    pos_ids[static_cast<size_t>(idx) * 4 + 0] = r_axis;
+                    pos_ids[static_cast<size_t>(idx) * 4 + 1] = f_ref;
+                    pos_ids[static_cast<size_t>(idx) * 4 + 2] = static_cast<float>(rh) - rh_center;
+                    pos_ids[static_cast<size_t>(idx) * 4 + 3] = static_cast<float>(rw) - rw_center;
+                }
+            }
+            off += r.H_lat * r.W_lat;
+        }
+    }
+}
+
+void build_moss_ref_only_pos_ids(
+    const std::vector<ReferenceLatent>& refs,
+    EditFormat format,
+    int64_t text_len_for_rope,
+    std::vector<float>& pos_ids) {
+    int64_t ref_len = 0;
+    for (const auto& r : refs) {
+        ref_len += r.H_lat * r.W_lat;
+    }
+    pos_ids.assign(static_cast<size_t>(ref_len) * 4, 0.0f);
+    int64_t off = 0;
+    const float f_ref = (format == EditFormat::MossImageEdit) ? 0.0f : static_cast<float>(text_len_for_rope);
+    for (size_t ri = 0; ri < refs.size(); ++ri) {
+        const auto& r = refs[ri];
+        const float rh_center = static_cast<float>(r.H_lat - 1) * 0.5f;
+        const float rw_center = static_cast<float>(r.W_lat - 1) * 0.5f;
+        const float r_axis = static_cast<float>(ri + 1);
+        for (int64_t rh = 0; rh < r.H_lat; ++rh) {
+            for (int64_t rw = 0; rw < r.W_lat; ++rw) {
+                const int64_t idx = off + rh * r.W_lat + rw;
+                pos_ids[static_cast<size_t>(idx) * 4 + 0] = r_axis;
+                pos_ids[static_cast<size_t>(idx) * 4 + 1] = f_ref;
+                pos_ids[static_cast<size_t>(idx) * 4 + 2] = static_cast<float>(rh) - rh_center;
+                pos_ids[static_cast<size_t>(idx) * 4 + 3] = static_cast<float>(rw) - rw_center;
+            }
+        }
+        off += r.H_lat * r.W_lat;
+    }
 }
 
 } // namespace
@@ -113,7 +189,8 @@ Status MossDiT::load(
     const SafetensorsReader& reader,
     VramArena& arena,
     PinnedStagingPool& staging,
-    cudaStream_t stream) {
+    cudaStream_t stream,
+    const std::atomic<bool>* cancel_flag) {
     auto cq_map = reader.extract_comfy_quant_map();
     if (!cq_map.ok()) return cq_map.status();
     auto find = [&](const std::string& name) -> std::optional<DiTTensor> {
@@ -121,14 +198,15 @@ Status MossDiT::load(
         if (!tensor) return std::nullopt;
         return DiTTensor{reader.tensor_data(*tensor), tensor->byte_size, tensor->shape, tensor->dtype, std::nullopt};
     };
-    return load_weights(find, cq_map.value(), arena, staging, stream);
+    return load_weights(find, cq_map.value(), arena, staging, stream, cancel_flag);
 }
 
 Status MossDiT::load(
     const GgufReader& reader,
     VramArena& arena,
     PinnedStagingPool& staging,
-    cudaStream_t stream) {
+    cudaStream_t stream,
+    const std::atomic<bool>* cancel_flag) {
     auto find = [&](const std::string& name) -> std::optional<DiTTensor> {
         const auto* tensor = reader.find_tensor(name);
         if (!tensor) return std::nullopt;
@@ -145,7 +223,7 @@ Status MossDiT::load(
         }
         return result;
     };
-    return load_weights(find, {}, arena, staging, stream);
+    return load_weights(find, {}, arena, staging, stream, cancel_flag);
 }
 
 template <typename Lookup>
@@ -154,8 +232,10 @@ Status MossDiT::load_weights(
     const std::unordered_map<std::string, ComfyQuantMeta>& cq_map,
     VramArena& arena,
     PinnedStagingPool& staging,
-    cudaStream_t stream) {
+    cudaStream_t stream,
+    const std::atomic<bool>* cancel_flag) {
     ScopedNvtxRange range("DiT model upload");
+    CMOSS_RETURN_IF_ERROR(check_dit_cancel(cancel_flag));
     ScopedTimer timer;
     auto dispatcher = SMDispatcher::current();
     if (!dispatcher.ok()) return dispatcher.status();
@@ -328,6 +408,7 @@ Status MossDiT::load_weights(
     blocks_.clear();
     blocks_.resize(static_cast<size_t>(cfg_.num_layers));
     for (int i = 0; i < cfg_.num_layers; ++i) {
+        CMOSS_RETURN_IF_ERROR(check_dit_cancel(cancel_flag));
         const std::string p = "layers." + std::to_string(i) + ".";
         BlockWeights& bw = blocks_[static_cast<size_t>(i)];
         CMOSS_RETURN_IF_ERROR(load_vector(p + "norm1.weight", D, bw.norm1));
@@ -356,13 +437,15 @@ Status MossDiT::apply_lora(
     const LoraWeights& lora,
     VramArena& arena,
     PinnedStagingPool& staging,
-    cudaStream_t stream) {
+    cudaStream_t stream,
+    const std::atomic<bool>* cancel_flag) {
     if (blocks_.empty()) {
         return Status::Error(ErrorCode::InternalError, "MossDiT must be loaded before applying LoRA");
     }
     graphs_.clear();
 
     for (const auto& mod : lora.modules()) {
+        CMOSS_RETURN_IF_ERROR(check_dit_cancel(cancel_flag));
         if (mod.layer_idx < 0 || mod.layer_idx >= cfg_.num_layers) continue;
         BlockWeights& bw = blocks_[static_cast<size_t>(mod.layer_idx)];
 
@@ -536,6 +619,352 @@ Status MossDiT::run_linear(
     return Status::Ok();
 }
 
+Status MossDiT::build_ref_kv_cache(
+    const std::vector<ReferenceLatent>& refs,
+    EditFormat format,
+    int64_t text_len_for_rope,
+    VramArena& arena,
+    MossRefKvCache& out_cache,
+    cudaStream_t stream,
+    const std::atomic<bool>* cancel_flag) const {
+    out_cache = MossRefKvCache{};
+    CMOSS_RETURN_IF_ERROR(check_dit_cancel(cancel_flag));
+    if (blocks_.empty()) {
+        return Status::Error(ErrorCode::InternalError, "MossDiT is not loaded");
+    }
+    if (refs.empty()) {
+        return Status::Ok();
+    }
+
+    int64_t ref_len = 0;
+    int64_t max_ref_pixels = 0;
+    for (const auto& r : refs) {
+        if (r.H_lat <= 0 || r.W_lat <= 0 ||
+            r.nchw.size() != static_cast<size_t>(cfg_.latent_channels * r.H_lat * r.W_lat)) {
+            return Status::Error(ErrorCode::InvalidArgument, "Invalid reference latent dimensions");
+        }
+        const int64_t hw = r.H_lat * r.W_lat;
+        ref_len += hw;
+        max_ref_pixels = std::max(max_ref_pixels, hw);
+    }
+
+    ScopedNvtxRange range("DiT build_ref_kv_cache");
+    ScopedTimer timer;
+
+    const int64_t D = cfg_.dim;
+    const int64_t F = cfg_.ffn_dim;
+    const int64_t C = cfg_.latent_channels;
+    const int64_t HD = cfg_.head_dim;
+
+    out_cache.ref_len = ref_len;
+    out_cache.format = format;
+    out_cache.text_len_for_rope = text_len_for_rope;
+
+    const size_t kv_elem_count = static_cast<size_t>(ref_len * D);
+    const size_t kv_bytes_per_tensor = kv_elem_count * sizeof(uint16_t);
+    const size_t total_kv_bytes = static_cast<size_t>(cfg_.num_layers) * 2 * (kv_bytes_per_tensor + 256);
+    const bool store_on_gpu = arena.free_bytes() > total_kv_bytes + (1536ULL << 20);
+    out_cache.on_gpu = store_on_gpu;
+
+    if (store_on_gpu) {
+        out_cache.k_gpu.resize(static_cast<size_t>(cfg_.num_layers), nullptr);
+        out_cache.v_gpu.resize(static_cast<size_t>(cfg_.num_layers), nullptr);
+        for (int i = 0; i < cfg_.num_layers; ++i) {
+            auto kg = arena.allocate_persistent(kv_bytes_per_tensor, 256);
+            auto vg = arena.allocate_persistent(kv_bytes_per_tensor, 256);
+            if (!kg.ok() || !vg.ok()) {
+                return Status::Error(ErrorCode::OutOfMemory, "Reference KV cache persistent allocation OOM");
+            }
+            out_cache.k_gpu[static_cast<size_t>(i)] = kg.value();
+            out_cache.v_gpu[static_cast<size_t>(i)] = vg.value();
+        }
+    } else {
+        out_cache.k_host.resize(static_cast<size_t>(cfg_.num_layers));
+        out_cache.v_host.resize(static_cast<size_t>(cfg_.num_layers));
+        for (int i = 0; i < cfg_.num_layers; ++i) {
+            CMOSS_RETURN_IF_ERROR(check_dit_cancel(cancel_flag));
+            out_cache.k_host[static_cast<size_t>(i)].resize(kv_elem_count);
+            out_cache.v_host[static_cast<size_t>(i)].resize(kv_elem_count);
+        }
+    }
+
+    VramArena::ScopedScratch arena_scope(arena);
+    auto alloc_f32 = [&](size_t numel) -> Result<float*> {
+        auto r = arena.allocate_scratch(numel * sizeof(float), 256);
+        if (!r.ok()) return r.status();
+        return static_cast<float*>(r.value());
+    };
+    auto alloc_void = [&](size_t bytes) -> Result<void*> {
+        auto r = arena.allocate_scratch(bytes, 256);
+        if (!r.ok()) return r.status();
+        return r.value();
+    };
+
+    ScratchContext sc;
+    if (max_unpacked_elems_) {
+        auto r = alloc_void(max_unpacked_elems_ * 2ULL); if (!r.ok()) return r.status();
+        sc.unpacked_f16 = r.value();
+    }
+    if (max_weight_rows_) {
+        auto r = alloc_f32(max_weight_rows_); if (!r.ok()) return r.status();
+        sc.weight_row_scales = r.value();
+    }
+    void* kv_tmp_f16 = nullptr;
+    if (!store_on_gpu) {
+        auto r = alloc_void(kv_bytes_per_tensor); if (!r.ok()) return r.status();
+        kv_tmp_f16 = r.value();
+    }
+
+    auto x_r = alloc_f32(static_cast<size_t>(ref_len * D)); if (!x_r.ok()) return x_r.status();
+    auto y_r = alloc_f32(static_cast<size_t>(ref_len * D)); if (!y_r.ok()) return y_r.status();
+    auto q_r = alloc_f32(static_cast<size_t>(ref_len * D)); if (!q_r.ok()) return q_r.status();
+    auto k_r = alloc_f32(static_cast<size_t>(ref_len * D)); if (!k_r.ok()) return k_r.status();
+    auto v_r = alloc_f32(static_cast<size_t>(ref_len * D)); if (!v_r.ok()) return v_r.status();
+    auto attn_out_r = alloc_f32(static_cast<size_t>(ref_len * D)); if (!attn_out_r.ok()) return attn_out_r.status();
+    auto pos_ids_r = alloc_f32(static_cast<size_t>(ref_len * 4)); if (!pos_ids_r.ok()) return pos_ids_r.status();
+
+    float* rope = nullptr;
+    if (options_.cache_rope) {
+        auto r = alloc_f32(static_cast<size_t>(ref_len * 128));
+        if (!r.ok()) return r.status();
+        rope = r.value();
+    }
+    auto t_emb_r = alloc_f32(256); if (!t_emb_r.ok()) return t_emb_r.status();
+    auto vec_r = alloc_f32(static_cast<size_t>(D)); if (!vec_r.ok()) return vec_r.status();
+    auto mod_r = alloc_f32(static_cast<size_t>(6 * D)); if (!mod_r.ok()) return mod_r.status();
+    auto lat_nchw_r = alloc_f32(static_cast<size_t>(C * max_ref_pixels)); if (!lat_nchw_r.ok()) return lat_nchw_r.status();
+    auto lat_nhwc_r = alloc_f32(static_cast<size_t>(max_ref_pixels * C)); if (!lat_nhwc_r.ok()) return lat_nhwc_r.status();
+
+    void* flash_packed = nullptr;
+    float* flash_maxima = nullptr;
+    const bool use_flash_attention = flash_attention_ && ref_len >= 512;
+    if (use_flash_attention) {
+        auto packed = alloc_void(static_cast<size_t>(3 * ref_len * D) * sizeof(uint16_t));
+        if (!packed.ok()) return packed.status();
+        auto maxima = alloc_f32(static_cast<size_t>(3 * cfg_.num_heads));
+        if (!maxima.ok()) return maxima.status();
+        flash_packed = packed.value();
+        flash_maxima = maxima.value();
+    }
+    const int64_t B_q = ref_len > 16384 ? 256 : 512;
+    float* legacy_scales = nullptr;
+    void* legacy_k = nullptr;
+    void* legacy_v = nullptr;
+    void* legacy_q = nullptr;
+    float* legacy_scores = nullptr;
+    void* legacy_probs = nullptr;
+    float* legacy_out = nullptr;
+    if (!use_flash_attention && ref_len >= 1024) {
+        auto scales = alloc_f32(3);
+        auto k_buf = alloc_void(static_cast<size_t>(ref_len * HD) * sizeof(uint16_t));
+        auto v_buf = alloc_void(static_cast<size_t>(ref_len * HD) * sizeof(uint16_t));
+        auto q_buf = alloc_void(static_cast<size_t>(B_q * HD) * sizeof(uint16_t));
+        auto scores = alloc_f32(static_cast<size_t>(B_q * ref_len));
+        auto probs = alloc_void(static_cast<size_t>(B_q * ref_len) * sizeof(uint16_t));
+        auto out = alloc_f32(static_cast<size_t>(B_q * HD));
+        if (!scales.ok() || !k_buf.ok() || !v_buf.ok() || !q_buf.ok() || !scores.ok() || !probs.ok() || !out.ok()) {
+            return Status::Error(ErrorCode::OutOfMemory, "Reference KV cache attention OOM");
+        }
+        legacy_scales = scales.value();
+        legacy_k = k_buf.value();
+        legacy_v = v_buf.value();
+        legacy_q = q_buf.value();
+        legacy_scores = scores.value();
+        legacy_probs = probs.value();
+        legacy_out = out.value();
+    }
+
+    float* proj_buf = nullptr;
+    float* ffn_act = nullptr;
+    const auto chunk_mark = arena.scratch_mark();
+    int64_t chunk_S = std::min(ref_len, kMaxLinearChunk);
+    for (;;) {
+        auto act = alloc_void(static_cast<size_t>(chunk_S) * 16384ULL * sizeof(uint16_t));
+        auto scales = alloc_f32(static_cast<size_t>(chunk_S));
+        bool lora_ok = true;
+        if (lora_bypass_count_ > 0) {
+            auto tmp = alloc_f32(static_cast<size_t>(chunk_S) * max_lora_rank_);
+            auto delta = alloc_f32(static_cast<size_t>(chunk_S) * max_lora_out_);
+            if (!tmp.ok() || !delta.ok()) lora_ok = false;
+            else {
+                sc.lora_tmp_f32 = tmp.value();
+                sc.lora_delta_f32 = delta.value();
+            }
+        }
+        auto projection = alloc_f32(static_cast<size_t>(chunk_S * std::max(3 * D, 2 * F)));
+        Status act_status = Status::Ok();
+        if (!(options_.fuse_situ && lora_bypass_count_ == 0)) {
+            auto activation = alloc_f32(static_cast<size_t>(chunk_S * F));
+            if (!activation.ok()) act_status = activation.status();
+            else ffn_act = activation.value();
+        }
+        if (act.ok() && scales.ok() && lora_ok && projection.ok() && act_status.ok()) {
+            sc.act_f16 = act.value();
+            sc.row_scales = scales.value();
+            proj_buf = projection.value();
+            sc.linear_chunk = chunk_S;
+            break;
+        }
+        if (chunk_S <= 256) {
+            return Status::Error(ErrorCode::OutOfMemory, "Reference KV cache linear scratch OOM");
+        }
+        arena.reset_scratch(chunk_mark);
+        chunk_S = std::max<int64_t>(256, chunk_S / 2);
+    }
+
+    float* x = x_r.value();
+    float* y = y_r.value();
+    float* qkv = proj_buf;
+    float* q = q_r.value();
+    float* k = k_r.value();
+    float* v = v_r.value();
+    float* attn_out = attn_out_r.value();
+    float* ffn_buf = proj_buf;
+    float* pos_ids = pos_ids_r.value();
+    float* t_emb = t_emb_r.value();
+    float* vec = vec_r.value();
+    float* mod = mod_r.value();
+
+    std::vector<float> h_pos_ids;
+    build_moss_ref_only_pos_ids(refs, format, text_len_for_rope, h_pos_ids);
+    CMOSS_CHECK_CUDA(cudaMemcpyAsync(pos_ids, h_pos_ids.data(), h_pos_ids.size() * sizeof(float), cudaMemcpyHostToDevice, stream));
+
+    std::vector<float> h_t_emb;
+    build_timestep_embedding_256(0.0f, h_t_emb);
+    CMOSS_CHECK_CUDA(cudaMemcpyAsync(t_emb, h_t_emb.data(), h_t_emb.size() * sizeof(float), cudaMemcpyHostToDevice, stream));
+
+    if (rope) {
+        CMOSS_RETURN_IF_ERROR(cuda_ops::dit_build_rope_4d_f32(pos_ids, rope, ref_len, cfg_.rope_theta, stream));
+    }
+
+    CMOSS_RETURN_IF_ERROR(run_linear(time_in_, t_emb, vec, 1, sc, stream));
+    CMOSS_RETURN_IF_ERROR(cuda_ops::silu_inplace_f32(vec, static_cast<size_t>(D), stream));
+    CMOSS_RETURN_IF_ERROR(run_linear(time_out_, vec, y, 1, sc, stream));
+    CMOSS_RETURN_IF_ERROR(run_linear(shared_mod_, y, mod, 1, sc, stream));
+
+    const float* shift1 = mod + 0 * D;
+    const float* scale1 = mod + 1 * D;
+    const float* gate1  = mod + 2 * D;
+    const float* shift2 = mod + 3 * D;
+    const float* scale2 = mod + 4 * D;
+    const float* gate2  = mod + 5 * D;
+
+    int64_t tok_off = 0;
+    for (const auto& r : refs) {
+        const int64_t hw = r.H_lat * r.W_lat;
+        CMOSS_CHECK_CUDA(cudaMemcpyAsync(
+            lat_nchw_r.value(), r.nchw.data(),
+            static_cast<size_t>(C * hw) * sizeof(float), cudaMemcpyHostToDevice, stream));
+        CMOSS_RETURN_IF_ERROR(cuda_ops::nchw_to_nhwc_f32(lat_nchw_r.value(), lat_nhwc_r.value(), C, r.H_lat, r.W_lat, stream));
+        CMOSS_RETURN_IF_ERROR(run_linear(video_embedder_, lat_nhwc_r.value(), x + tok_off * D, hw, sc, stream));
+        tok_off += hw;
+    }
+
+    for (int i = 0; i < cfg_.num_layers; ++i) {
+        if (cancel_flag && i % kLayersPerCancelCheckpoint == 0) {
+            CMOSS_RETURN_IF_ERROR(wait_for_dit_checkpoint(cancel_flag, stream));
+        }
+        const BlockWeights& bw = blocks_[static_cast<size_t>(i)];
+
+        for (int64_t off = 0; off < ref_len; off += chunk_S) {
+            const int64_t cur = std::min(chunk_S, ref_len - off);
+            CMOSS_RETURN_IF_ERROR(cuda_ops::modulated_rmsnorm_f32(
+                x + off * D, bw.norm1.data, shift1, scale1, y + off * D, cur, D, cfg_.rms_norm_eps, stream, bw.norm1.dtype));
+            if (fused_qkv_) {
+                CMOSS_RETURN_IF_ERROR(run_linear(bw.qkv, y + off * D, qkv, cur, sc, stream));
+                CMOSS_RETURN_IF_ERROR(cuda_ops::dit_qk_norm_rope_4d_f32(
+                    qkv, nullptr, nullptr, nullptr, q + off * D, k + off * D, v + off * D,
+                    bw.q_norm.data, bw.k_norm.data, pos_ids + off * 4, cur, cfg_.num_heads, cfg_.head_dim,
+                    cfg_.rope_theta, cfg_.rms_norm_eps, stream, rope ? rope + off * 128 : nullptr, bw.q_norm.dtype, bw.k_norm.dtype));
+            } else {
+                CMOSS_RETURN_IF_ERROR(run_linear(bw.q, y + off * D, qkv, cur, sc, stream));
+                CMOSS_RETURN_IF_ERROR(run_linear(bw.k, y + off * D, qkv + cur * D, cur, sc, stream));
+                CMOSS_RETURN_IF_ERROR(run_linear(bw.v, y + off * D, qkv + 2 * cur * D, cur, sc, stream));
+                CMOSS_RETURN_IF_ERROR(cuda_ops::dit_qk_norm_rope_4d_f32(
+                    nullptr, qkv, qkv + cur * D, qkv + 2 * cur * D, q + off * D, k + off * D, v + off * D,
+                    bw.q_norm.data, bw.k_norm.data, pos_ids + off * 4, cur, cfg_.num_heads, cfg_.head_dim,
+                    cfg_.rope_theta, cfg_.rms_norm_eps, stream, rope ? rope + off * 128 : nullptr, bw.q_norm.dtype, bw.k_norm.dtype));
+            }
+        }
+
+        if (store_on_gpu) {
+            CMOSS_RETURN_IF_ERROR(cuda_ops::f32_to_f16(
+                k, const_cast<void*>(out_cache.k_gpu[static_cast<size_t>(i)]), kv_elem_count, stream));
+            CMOSS_RETURN_IF_ERROR(cuda_ops::f32_to_f16(
+                v, const_cast<void*>(out_cache.v_gpu[static_cast<size_t>(i)]), kv_elem_count, stream));
+        } else {
+            CMOSS_RETURN_IF_ERROR(cuda_ops::f32_to_f16(k, kv_tmp_f16, kv_elem_count, stream));
+            CMOSS_CHECK_CUDA(cudaMemcpyAsync(
+                out_cache.k_host[static_cast<size_t>(i)].data(), kv_tmp_f16, kv_bytes_per_tensor, cudaMemcpyDeviceToHost, stream));
+            CMOSS_CHECK_CUDA(cudaStreamSynchronize(stream));
+            CMOSS_RETURN_IF_ERROR(cuda_ops::f32_to_f16(v, kv_tmp_f16, kv_elem_count, stream));
+            CMOSS_CHECK_CUDA(cudaMemcpyAsync(
+                out_cache.v_host[static_cast<size_t>(i)].data(), kv_tmp_f16, kv_bytes_per_tensor, cudaMemcpyDeviceToHost, stream));
+            CMOSS_CHECK_CUDA(cudaStreamSynchronize(stream));
+        }
+
+        if (use_flash_attention) {
+            CMOSS_RETURN_IF_ERROR(flash_attention_(
+                q, k, v, attn_out, flash_packed, flash_maxima,
+                static_cast<int>(ref_len), static_cast<int>(ref_len), cfg_.num_heads, stream));
+        } else if (ref_len < 1024) {
+            CMOSS_RETURN_IF_ERROR(cuda_ops::dit_bidirectional_flash_attn_f32(
+                q, k, v, attn_out, ref_len, ref_len, cfg_.num_heads, cfg_.head_dim, stream));
+        } else {
+            float* d_q_max = legacy_scales + 0;
+            float* d_k_max = legacy_scales + 1;
+            float* d_v_max = legacy_scales + 2;
+            const float base_scale = 1.0f / std::sqrt(static_cast<float>(HD));
+
+            for (int h = 0; h < cfg_.num_heads; ++h) {
+                const int64_t h_off = static_cast<int64_t>(h) * HD;
+                CMOSS_RETURN_IF_ERROR(cuda_ops::extract_head_absmax_f32(q, d_q_max, ref_len, D, h_off, HD, stream));
+                CMOSS_RETURN_IF_ERROR(cuda_ops::extract_head_absmax_f32(k, d_k_max, ref_len, D, h_off, HD, stream));
+                CMOSS_RETURN_IF_ERROR(cuda_ops::extract_head_absmax_f32(v, d_v_max, ref_len, D, h_off, HD, stream));
+                CMOSS_RETURN_IF_ERROR(cuda_ops::extract_head_f32_to_f16_scaled(k, legacy_k, d_k_max, ref_len, D, h_off, HD, stream));
+                CMOSS_RETURN_IF_ERROR(cuda_ops::extract_head_f32_to_f16_scaled(v, legacy_v, d_v_max, ref_len, D, h_off, HD, stream));
+
+                for (int64_t q_off = 0; q_off < ref_len; q_off += B_q) {
+                    const int64_t cur_q = std::min(B_q, ref_len - q_off);
+                    CMOSS_RETURN_IF_ERROR(cuda_ops::extract_head_f32_to_f16_scaled(
+                        q + q_off * D, legacy_q, d_q_max, cur_q, D, h_off, HD, stream));
+                    CMOSS_RETURN_IF_ERROR(gemm_.linear_f16_to_f32(
+                        legacy_q, legacy_k, legacy_scores, cur_q, ref_len, HD, stream));
+                    CMOSS_RETURN_IF_ERROR(cuda_ops::attn_softmax_scale_to_f16(
+                        legacy_scores, legacy_probs, cur_q, ref_len, base_scale, d_q_max, d_k_max, stream));
+                    CMOSS_RETURN_IF_ERROR(gemm_.matmul_f16_to_f32(
+                        legacy_probs, false, legacy_v, false, legacy_out, cur_q, HD, ref_len, stream));
+                    CMOSS_RETURN_IF_ERROR(cuda_ops::scatter_head_f32_scaled(
+                        legacy_out, attn_out + q_off * D, d_v_max, cur_q, D, h_off, HD, stream));
+                }
+            }
+        }
+
+        CMOSS_RETURN_IF_ERROR(run_linear(bw.o, attn_out, y, ref_len, sc, stream));
+        CMOSS_RETURN_IF_ERROR(cuda_ops::gated_residual_add_f32(x, y, gate1, nullptr, ref_len, D, stream));
+
+        for (int64_t off = 0; off < ref_len; off += chunk_S) {
+            const int64_t cur = std::min(chunk_S, ref_len - off);
+            CMOSS_RETURN_IF_ERROR(cuda_ops::modulated_rmsnorm_f32(
+                x + off * D, bw.norm2.data, shift2, scale2, y + off * D, cur, D, cfg_.rms_norm_eps, stream, bw.norm2.dtype));
+            CMOSS_RETURN_IF_ERROR(run_linear(bw.ffn_up_gate, y + off * D, ffn_buf, cur, sc, stream));
+            if (options_.fuse_situ && bw.ffn_down.bypass_loras.empty()) {
+                CMOSS_RETURN_IF_ERROR(run_linear(bw.ffn_down, ffn_buf, y + off * D, cur, sc, stream, true));
+            } else {
+                CMOSS_RETURN_IF_ERROR(cuda_ops::dit_situ_f32(ffn_buf, nullptr, ffn_act, cur, F, true, stream));
+                CMOSS_RETURN_IF_ERROR(run_linear(bw.ffn_down, ffn_act, y + off * D, cur, sc, stream));
+            }
+            CMOSS_RETURN_IF_ERROR(cuda_ops::gated_residual_add_f32(x + off * D, y + off * D, gate2, nullptr, cur, D, stream));
+        }
+    }
+
+    CMOSS_CHECK_CUDA(cudaStreamSynchronize(stream));
+    CMOSS_RETURN_IF_ERROR(check_dit_cancel(cancel_flag));
+    CMOSS_LOG_INFO("Built MossRefKvCache: ref_len=", ref_len, ", on_gpu=", store_on_gpu,
+                   ", ", (total_kv_bytes / (1024.0 * 1024.0)), " MiB in ", timer.elapsed_ms(), " ms");
+    return Status::Ok();
+}
+
 Status MossDiT::forward(
     const float* latent_nchw,
     int64_t H_lat,
@@ -547,16 +976,39 @@ Status MossDiT::forward(
     VramArena& arena,
     float* out_velocity_nchw,
     bool io_on_device,
-    cudaStream_t stream) const {
+    cudaStream_t stream,
+    const MossRefKvCache* ref_kv,
+    const std::vector<ReferenceLatent>* ref_latents_no_kv,
+    const std::atomic<bool>* cancel_flag) const {
     ScopedNvtxRange range("DiT forward");
+    CMOSS_RETURN_IF_ERROR(check_dit_cancel(cancel_flag));
     if (blocks_.empty()) {
         return Status::Error(ErrorCode::InternalError, "MossDiT is not loaded");
     }
     if (H_lat <= 0 || W_lat <= 0 || text_len <= 0) {
         return Status::Error(ErrorCode::InvalidArgument, "Invalid DiT input dimensions");
     }
+    const bool has_ref_kv = (ref_kv != nullptr && ref_kv->valid());
+    const bool has_ref_no_kv = (!has_ref_kv && ref_latents_no_kv != nullptr && !ref_latents_no_kv->empty());
+    int64_t ref_len_no_kv = 0;
+    int64_t max_ref_no_kv_pixels = 0;
+    if (has_ref_no_kv) {
+        for (const auto& r : *ref_latents_no_kv) {
+            if (r.H_lat <= 0 || r.W_lat <= 0 ||
+                r.nchw.size() != static_cast<size_t>(cfg_.latent_channels * r.H_lat * r.W_lat)) {
+                return Status::Error(ErrorCode::InvalidArgument, "Invalid reference latent dimensions");
+            }
+            const int64_t hw = r.H_lat * r.W_lat;
+            ref_len_no_kv += hw;
+            max_ref_no_kv_pixels = std::max(max_ref_no_kv_pixels, hw);
+        }
+    }
+
     const int64_t img_len = H_lat * W_lat;
-    const int64_t S = img_len + text_len;
+    const int64_t S_main = img_len + text_len;
+    const int64_t S = S_main + ref_len_no_kv;
+    const int64_t ref_kv_len = has_ref_kv ? ref_kv->ref_len : 0;
+    const int64_t S_kv = ref_kv_len + S;
     const int64_t D = cfg_.dim;     // 3072
     const int64_t F = cfg_.ffn_dim; // 8192
     const int64_t C = cfg_.latent_channels; // 128
@@ -588,8 +1040,8 @@ Status MossDiT::forward(
     auto x_r = alloc_f32(static_cast<size_t>(S * D)); if (!x_r.ok()) return x_r.status();
     auto y_r = alloc_f32(static_cast<size_t>(S * D)); if (!y_r.ok()) return y_r.status();
     auto q_r = alloc_f32(static_cast<size_t>(S * D)); if (!q_r.ok()) return q_r.status();
-    auto k_r = alloc_f32(static_cast<size_t>(S * D)); if (!k_r.ok()) return k_r.status();
-    auto v_r = alloc_f32(static_cast<size_t>(S * D)); if (!v_r.ok()) return v_r.status();
+    auto k_r = alloc_f32(static_cast<size_t>(S_kv * D)); if (!k_r.ok()) return k_r.status();
+    auto v_r = alloc_f32(static_cast<size_t>(S_kv * D)); if (!v_r.ok()) return v_r.status();
     auto attn_out_r = alloc_f32(static_cast<size_t>(S * D)); if (!attn_out_r.ok()) return attn_out_r.status();
     auto ffn_gate_r = alloc_f32(static_cast<size_t>(text_len * F)); if (!ffn_gate_r.ok()) return ffn_gate_r.status();
 
@@ -605,22 +1057,42 @@ Status MossDiT::forward(
     auto mod_r = alloc_f32(static_cast<size_t>(6 * D)); if (!mod_r.ok()) return mod_r.status();
     auto head_mod_r = alloc_f32(static_cast<size_t>(2 * D)); if (!head_mod_r.ok()) return head_mod_r.status();
 
-    auto lat_nchw_r = alloc_f32(static_cast<size_t>(C * img_len)); if (!lat_nchw_r.ok()) return lat_nchw_r.status();
-    auto lat_nhwc_r = alloc_f32(static_cast<size_t>(img_len * C)); if (!lat_nhwc_r.ok()) return lat_nhwc_r.status();
+    float* t_emb_t0 = nullptr;
+    float* mod_t0 = nullptr;
+    if (has_ref_no_kv) {
+        auto te0 = alloc_f32(256); if (!te0.ok()) return te0.status();
+        auto m0 = alloc_f32(static_cast<size_t>(6 * D)); if (!m0.ok()) return m0.status();
+        t_emb_t0 = te0.value();
+        mod_t0 = m0.value();
+    }
+
+    void* kv_host_tmp_f16 = nullptr;
+    if (has_ref_kv && !ref_kv->on_gpu) {
+        auto r = alloc_void(static_cast<size_t>(ref_kv_len * D) * sizeof(uint16_t));
+        if (!r.ok()) return r.status();
+        kv_host_tmp_f16 = r.value();
+    }
+
+    const int64_t max_img_pixels = std::max(img_len, max_ref_no_kv_pixels);
+    auto lat_nchw_r = alloc_f32(static_cast<size_t>(C * max_img_pixels)); if (!lat_nchw_r.ok()) return lat_nchw_r.status();
+    auto lat_nhwc_r = alloc_f32(static_cast<size_t>(max_img_pixels * C)); if (!lat_nhwc_r.ok()) return lat_nhwc_r.status();
     auto ctx_dev_r = alloc_f32(static_cast<size_t>(text_len * cfg_.text_dim)); if (!ctx_dev_r.ok()) return ctx_dev_r.status();
     void* flash_packed = nullptr;
     float* flash_maxima = nullptr;
-    const bool use_flash_attention = flash_attention_ && S >= 512;
-    if (use_flash_attention) {
-        auto packed = alloc_void(static_cast<size_t>(3 * S * D) * sizeof(uint16_t));
-        if (!packed.ok()) return packed.status();
+    if (flash_attention_ && S >= 512) {
+        const auto flash_mark = arena.scratch_mark();
+        auto packed = alloc_void(static_cast<size_t>((S + 2 * S_kv) * D) * sizeof(uint16_t));
         auto maxima = alloc_f32(static_cast<size_t>(3 * cfg_.num_heads));
-        if (!maxima.ok()) return maxima.status();
-        flash_packed = packed.value();
-        flash_maxima = maxima.value();
+        if (packed.ok() && maxima.ok()) {
+            flash_packed = packed.value();
+            flash_maxima = maxima.value();
+        } else {
+            arena.reset_scratch(flash_mark);
+        }
     }
+    const bool use_flash_attention = flash_packed != nullptr;
     const int64_t HD = cfg_.head_dim;
-    const int64_t B_q = S > 16384 ? 256 : 512;
+    const int64_t B_q = S_kv > 16384 ? 256 : 512;
     float* legacy_scales = nullptr;
     void* legacy_k = nullptr;
     void* legacy_v = nullptr;
@@ -628,13 +1100,13 @@ Status MossDiT::forward(
     float* legacy_scores = nullptr;
     void* legacy_probs = nullptr;
     float* legacy_out = nullptr;
-    if (!use_flash_attention && S >= 1024) {
+    if (!use_flash_attention && S_kv >= 1024) {
         auto scales = alloc_f32(3);
-        auto k_buf = alloc_void(static_cast<size_t>(S * HD) * sizeof(uint16_t));
-        auto v_buf = alloc_void(static_cast<size_t>(S * HD) * sizeof(uint16_t));
+        auto k_buf = alloc_void(static_cast<size_t>(S_kv * HD) * sizeof(uint16_t));
+        auto v_buf = alloc_void(static_cast<size_t>(S_kv * HD) * sizeof(uint16_t));
         auto q_buf = alloc_void(static_cast<size_t>(B_q * HD) * sizeof(uint16_t));
-        auto scores = alloc_f32(static_cast<size_t>(B_q * S));
-        auto probs = alloc_void(static_cast<size_t>(B_q * S) * sizeof(uint16_t));
+        auto scores = alloc_f32(static_cast<size_t>(B_q * S_kv));
+        auto probs = alloc_void(static_cast<size_t>(B_q * S_kv) * sizeof(uint16_t));
         auto out = alloc_f32(static_cast<size_t>(B_q * HD));
         if (!scales.ok() || !k_buf.ok() || !v_buf.ok() || !q_buf.ok() || !scores.ok() || !probs.ok() || !out.ok()) {
             return Status::Error(ErrorCode::OutOfMemory, "DiT chunked attention OOM");
@@ -690,7 +1162,8 @@ Status MossDiT::forward(
         chunk_S = std::max(min_chunk, chunk_S / 2);
     }
 
-    const bool graph_eligible = !io_on_device && !stream && graph_stream_ && &arena == graph_arena_;
+    const bool graph_eligible = !io_on_device && !stream && graph_stream_ && &arena == graph_arena_ &&
+                                !has_ref_kv && !has_ref_no_kv;
     GraphEntry* graph = nullptr;
     bool warm = false;
     if (graph_eligible) {
@@ -714,6 +1187,8 @@ Status MossDiT::forward(
     float* q = q_r.value();
     float* k = k_r.value();
     float* v = v_r.value();
+    float* k_main = k + ref_kv_len * D;
+    float* v_main = v + ref_kv_len * D;
     float* attn_out = attn_out_r.value();
     float* ffn_buf = proj_buf;
     float* ffn_gate = ffn_gate_r.value();
@@ -725,12 +1200,21 @@ Status MossDiT::forward(
 
     // Prepare host->device inputs
     std::vector<float> h_pos_ids;
-    build_moss_4d_pos_ids(H_lat, W_lat, text_len, h_pos_ids);
+    build_moss_4d_pos_ids(
+        H_lat, W_lat, text_len, h_pos_ids,
+        has_ref_no_kv ? ref_latents_no_kv : nullptr,
+        EditFormat::AiToolkitNoKvCache);
     CMOSS_CHECK_CUDA(cudaMemcpyAsync(pos_ids, h_pos_ids.data(), h_pos_ids.size() * sizeof(float), cudaMemcpyHostToDevice, stream));
 
     std::vector<float> h_t_emb;
     build_timestep_embedding_256(sigma, h_t_emb);
     CMOSS_CHECK_CUDA(cudaMemcpyAsync(t_emb, h_t_emb.data(), h_t_emb.size() * sizeof(float), cudaMemcpyHostToDevice, stream));
+
+    if (has_ref_no_kv) {
+        std::vector<float> h_t_emb0;
+        build_timestep_embedding_256(0.0f, h_t_emb0);
+        CMOSS_CHECK_CUDA(cudaMemcpyAsync(t_emb_t0, h_t_emb0.data(), h_t_emb0.size() * sizeof(float), cudaMemcpyHostToDevice, stream));
+    }
 
     const float* lat_nchw_dev = latent_nchw;
     const float* ctx_dev = context_f32;
@@ -750,6 +1234,13 @@ Status MossDiT::forward(
         CMOSS_RETURN_IF_ERROR(run_linear(shared_mod_, y, mod, 1, sc, stream));
         CMOSS_RETURN_IF_ERROR(run_linear(head_mod_, y, head_mod, 1, sc, stream));
 
+        if (has_ref_no_kv) {
+            CMOSS_RETURN_IF_ERROR(run_linear(time_in_, t_emb_t0, vec, 1, sc, stream));
+            CMOSS_RETURN_IF_ERROR(cuda_ops::silu_inplace_f32(vec, static_cast<size_t>(D), stream));
+            CMOSS_RETURN_IF_ERROR(run_linear(time_out_, vec, y, 1, sc, stream));
+            CMOSS_RETURN_IF_ERROR(run_linear(shared_mod_, y, mod_t0, 1, sc, stream));
+        }
+
         const float* shift1 = mod + 0 * D;
         const float* scale1 = mod + 1 * D;
         const float* gate1  = mod + 2 * D;
@@ -759,7 +1250,7 @@ Status MossDiT::forward(
         const float* head_shift = head_mod + 0 * D;
         const float* head_scale = head_mod + 1 * D;
 
-        // TextEmbedder: writes into x[img_len .. S - 1]
+        // TextEmbedder: writes into x[img_len .. S_main - 1]
         float* txt = x + img_len * D;
         CMOSS_RETURN_IF_ERROR(run_linear(text_proj_, ctx_dev, txt, text_len, sc, stream));
         const float* txt_pos_ids = pos_ids + img_len * 4;
@@ -769,11 +1260,11 @@ Status MossDiT::forward(
                 txt, tb.norm1.data, nullptr, nullptr, y, text_len, D, cfg_.rms_norm_eps, stream, tb.norm1.dtype));
             CMOSS_RETURN_IF_ERROR(run_linear(tb.qkv, y, qkv, text_len, sc, stream));
             CMOSS_RETURN_IF_ERROR(cuda_ops::dit_qk_norm_rope_4d_f32(
-                qkv, nullptr, nullptr, nullptr, q, k, v,
+                qkv, nullptr, nullptr, nullptr, q, k_main, v_main,
                 tb.q_norm.data, tb.k_norm.data, txt_pos_ids, text_len, cfg_.num_heads, cfg_.head_dim,
                 cfg_.rope_theta, cfg_.rms_norm_eps, stream, rope ? rope + img_len * 128 : nullptr, tb.q_norm.dtype, tb.k_norm.dtype));
             CMOSS_RETURN_IF_ERROR(cuda_ops::dit_bidirectional_flash_attn_f32(
-                q, k, v, attn_out, text_len, cfg_.num_heads, cfg_.head_dim, stream));
+                q, k_main, v_main, attn_out, text_len, text_len, cfg_.num_heads, cfg_.head_dim, stream));
             CMOSS_RETURN_IF_ERROR(run_linear(tb.proj, attn_out, y, text_len, sc, stream));
             CMOSS_RETURN_IF_ERROR(cuda_ops::add_scaled_f32(txt, y, 1.0f, static_cast<size_t>(text_len * D), stream));
 
@@ -790,19 +1281,35 @@ Status MossDiT::forward(
         CMOSS_RETURN_IF_ERROR(cuda_ops::nchw_to_nhwc_f32(lat_nchw_dev, lat_nhwc_r.value(), C, H_lat, W_lat, stream));
         CMOSS_RETURN_IF_ERROR(run_linear(video_embedder_, lat_nhwc_r.value(), x, img_len, sc, stream));
 
+        // Optional non-KV reference latents: write into x[S_main .. S - 1]
+        if (has_ref_no_kv) {
+            int64_t r_off = S_main;
+            for (const auto& r : *ref_latents_no_kv) {
+                const int64_t r_hw = r.H_lat * r.W_lat;
+                CMOSS_CHECK_CUDA(cudaMemcpyAsync(
+                    lat_nchw_r.value(), r.nchw.data(),
+                    static_cast<size_t>(C * r_hw) * sizeof(float), cudaMemcpyHostToDevice, stream));
+                CMOSS_RETURN_IF_ERROR(cuda_ops::nchw_to_nhwc_f32(lat_nchw_r.value(), lat_nhwc_r.value(), C, r.H_lat, r.W_lat, stream));
+                CMOSS_RETURN_IF_ERROR(run_linear(video_embedder_, lat_nhwc_r.value(), x + r_off * D, r_hw, sc, stream));
+                r_off += r_hw;
+            }
+        }
+
         // 42 Single-Stream Blocks
         for (int i = 0; i < cfg_.num_layers; ++i) {
+            if (cancel_flag && !graph && i % kLayersPerCancelCheckpoint == 0) {
+                CMOSS_RETURN_IF_ERROR(wait_for_dit_checkpoint(cancel_flag, stream));
+            }
             if (skip_set.count(i)) continue;
             const BlockWeights& bw = blocks_[static_cast<size_t>(i)];
 
-            for (int64_t off = 0; off < S; off += chunk_S) {
-                const int64_t cur = std::min(chunk_S, S - off);
+            auto run_norm1_chunk = [&](int64_t off, int64_t cur, const float* sh1, const float* sc1) -> Status {
                 CMOSS_RETURN_IF_ERROR(cuda_ops::modulated_rmsnorm_f32(
-                    x + off * D, bw.norm1.data, shift1, scale1, y + off * D, cur, D, cfg_.rms_norm_eps, stream, bw.norm1.dtype));
+                    x + off * D, bw.norm1.data, sh1, sc1, y + off * D, cur, D, cfg_.rms_norm_eps, stream, bw.norm1.dtype));
                 if (fused_qkv_) {
                     CMOSS_RETURN_IF_ERROR(run_linear(bw.qkv, y + off * D, qkv, cur, sc, stream));
                     CMOSS_RETURN_IF_ERROR(cuda_ops::dit_qk_norm_rope_4d_f32(
-                        qkv, nullptr, nullptr, nullptr, q + off * D, k + off * D, v + off * D,
+                        qkv, nullptr, nullptr, nullptr, q + off * D, k_main + off * D, v_main + off * D,
                         bw.q_norm.data, bw.k_norm.data, pos_ids + off * 4, cur, cfg_.num_heads, cfg_.head_dim,
                         cfg_.rope_theta, cfg_.rms_norm_eps, stream, rope ? rope + off * 128 : nullptr, bw.q_norm.dtype, bw.k_norm.dtype));
                 } else {
@@ -810,9 +1317,39 @@ Status MossDiT::forward(
                     CMOSS_RETURN_IF_ERROR(run_linear(bw.k, y + off * D, qkv + cur * D, cur, sc, stream));
                     CMOSS_RETURN_IF_ERROR(run_linear(bw.v, y + off * D, qkv + 2 * cur * D, cur, sc, stream));
                     CMOSS_RETURN_IF_ERROR(cuda_ops::dit_qk_norm_rope_4d_f32(
-                        nullptr, qkv, qkv + cur * D, qkv + 2 * cur * D, q + off * D, k + off * D, v + off * D,
+                        nullptr, qkv, qkv + cur * D, qkv + 2 * cur * D, q + off * D, k_main + off * D, v_main + off * D,
                         bw.q_norm.data, bw.k_norm.data, pos_ids + off * 4, cur, cfg_.num_heads, cfg_.head_dim,
                         cfg_.rope_theta, cfg_.rms_norm_eps, stream, rope ? rope + off * 128 : nullptr, bw.q_norm.dtype, bw.k_norm.dtype));
+                }
+                return Status::Ok();
+            };
+
+            for (int64_t off = 0; off < S_main; off += chunk_S) {
+                const int64_t cur = std::min(chunk_S, S_main - off);
+                CMOSS_RETURN_IF_ERROR(run_norm1_chunk(off, cur, shift1, scale1));
+            }
+            if (has_ref_no_kv) {
+                const float* ref_sh1 = mod_t0 + 0 * D;
+                const float* ref_sc1 = mod_t0 + 1 * D;
+                for (int64_t off = S_main; off < S; off += chunk_S) {
+                    const int64_t cur = std::min(chunk_S, S - off);
+                    CMOSS_RETURN_IF_ERROR(run_norm1_chunk(off, cur, ref_sh1, ref_sc1));
+                }
+            }
+
+            if (has_ref_kv) {
+                const size_t kv_elems = static_cast<size_t>(ref_kv_len * D);
+                if (ref_kv->on_gpu) {
+                    CMOSS_RETURN_IF_ERROR(cuda_ops::f16_to_f32(ref_kv->k_gpu[static_cast<size_t>(i)], k, kv_elems, stream));
+                    CMOSS_RETURN_IF_ERROR(cuda_ops::f16_to_f32(ref_kv->v_gpu[static_cast<size_t>(i)], v, kv_elems, stream));
+                } else {
+                    const size_t kv_bytes = kv_elems * sizeof(uint16_t);
+                    CMOSS_CHECK_CUDA(cudaMemcpyAsync(
+                        kv_host_tmp_f16, ref_kv->k_host[static_cast<size_t>(i)].data(), kv_bytes, cudaMemcpyHostToDevice, stream));
+                    CMOSS_RETURN_IF_ERROR(cuda_ops::f16_to_f32(kv_host_tmp_f16, k, kv_elems, stream));
+                    CMOSS_CHECK_CUDA(cudaMemcpyAsync(
+                        kv_host_tmp_f16, ref_kv->v_host[static_cast<size_t>(i)].data(), kv_bytes, cudaMemcpyHostToDevice, stream));
+                    CMOSS_RETURN_IF_ERROR(cuda_ops::f16_to_f32(kv_host_tmp_f16, v, kv_elems, stream));
                 }
             }
 
@@ -820,10 +1357,11 @@ Status MossDiT::forward(
                 ScopedNvtxRange attention_range("DiT joint attention");
                 if (use_flash_attention) {
                     CMOSS_RETURN_IF_ERROR(flash_attention_(
-                        q, k, v, attn_out, flash_packed, flash_maxima, static_cast<int>(S), cfg_.num_heads, stream));
-                } else if (S < 1024) {
+                        q, k, v, attn_out, flash_packed, flash_maxima,
+                        static_cast<int>(S), static_cast<int>(S_kv), cfg_.num_heads, stream));
+                } else if (S_kv < 1024) {
                     CMOSS_RETURN_IF_ERROR(cuda_ops::dit_bidirectional_flash_attn_f32(
-                        q, k, v, attn_out, S, cfg_.num_heads, cfg_.head_dim, stream));
+                        q, k, v, attn_out, S, S_kv, cfg_.num_heads, cfg_.head_dim, stream));
                 } else {
                     float* d_q_max = legacy_scales + 0;
                     float* d_k_max = legacy_scales + 1;
@@ -833,22 +1371,22 @@ Status MossDiT::forward(
                     for (int h = 0; h < cfg_.num_heads; ++h) {
                         const int64_t h_off = static_cast<int64_t>(h) * HD;
                         CMOSS_RETURN_IF_ERROR(cuda_ops::extract_head_absmax_f32(q, d_q_max, S, D, h_off, HD, stream));
-                        CMOSS_RETURN_IF_ERROR(cuda_ops::extract_head_absmax_f32(k, d_k_max, S, D, h_off, HD, stream));
-                        CMOSS_RETURN_IF_ERROR(cuda_ops::extract_head_absmax_f32(v, d_v_max, S, D, h_off, HD, stream));
-                        CMOSS_RETURN_IF_ERROR(cuda_ops::extract_head_f32_to_f16_scaled(k, legacy_k, d_k_max, S, D, h_off, HD, stream));
-                        CMOSS_RETURN_IF_ERROR(cuda_ops::extract_head_f32_to_f16_scaled(v, legacy_v, d_v_max, S, D, h_off, HD, stream));
+                        CMOSS_RETURN_IF_ERROR(cuda_ops::extract_head_absmax_f32(k, d_k_max, S_kv, D, h_off, HD, stream));
+                        CMOSS_RETURN_IF_ERROR(cuda_ops::extract_head_absmax_f32(v, d_v_max, S_kv, D, h_off, HD, stream));
+                        CMOSS_RETURN_IF_ERROR(cuda_ops::extract_head_f32_to_f16_scaled(k, legacy_k, d_k_max, S_kv, D, h_off, HD, stream));
+                        CMOSS_RETURN_IF_ERROR(cuda_ops::extract_head_f32_to_f16_scaled(v, legacy_v, d_v_max, S_kv, D, h_off, HD, stream));
 
                         for (int64_t q_off = 0; q_off < S; q_off += B_q) {
                             const int64_t cur_q = std::min(B_q, S - q_off);
                             CMOSS_RETURN_IF_ERROR(cuda_ops::extract_head_f32_to_f16_scaled(
                                 q + q_off * D, legacy_q, d_q_max, cur_q, D, h_off, HD, stream));
                             CMOSS_RETURN_IF_ERROR(gemm_.linear_f16_to_f32(
-                                legacy_q, legacy_k, legacy_scores, cur_q, S, HD,
+                                legacy_q, legacy_k, legacy_scores, cur_q, S_kv, HD,
                                 stream));
                             CMOSS_RETURN_IF_ERROR(cuda_ops::attn_softmax_scale_to_f16(
-                                legacy_scores, legacy_probs, cur_q, S, base_scale, d_q_max, d_k_max, stream));
+                                legacy_scores, legacy_probs, cur_q, S_kv, base_scale, d_q_max, d_k_max, stream));
                             CMOSS_RETURN_IF_ERROR(gemm_.matmul_f16_to_f32(
-                                legacy_probs, false, legacy_v, false, legacy_out, cur_q, HD, S,
+                                legacy_probs, false, legacy_v, false, legacy_out, cur_q, HD, S_kv,
                                 stream));
                             CMOSS_RETURN_IF_ERROR(cuda_ops::scatter_head_f32_scaled(
                                 legacy_out, attn_out + q_off * D, d_v_max, cur_q, D, h_off, HD, stream));
@@ -858,12 +1396,15 @@ Status MossDiT::forward(
 
             }
             CMOSS_RETURN_IF_ERROR(run_linear(bw.o, attn_out, y, S, sc, stream));
-            CMOSS_RETURN_IF_ERROR(cuda_ops::gated_residual_add_f32(x, y, gate1, nullptr, S, D, stream));
+            CMOSS_RETURN_IF_ERROR(cuda_ops::gated_residual_add_f32(x, y, gate1, nullptr, S_main, D, stream));
+            if (has_ref_no_kv) {
+                CMOSS_RETURN_IF_ERROR(cuda_ops::gated_residual_add_f32(
+                    x + S_main * D, y + S_main * D, mod_t0 + 2 * D, nullptr, ref_len_no_kv, D, stream));
+            }
 
-            for (int64_t off = 0; off < S; off += chunk_S) {
-                const int64_t cur = std::min(chunk_S, S - off);
+            auto run_ffn_chunk = [&](int64_t off, int64_t cur, const float* sh2, const float* sc2, const float* gt2) -> Status {
                 CMOSS_RETURN_IF_ERROR(cuda_ops::modulated_rmsnorm_f32(
-                    x + off * D, bw.norm2.data, shift2, scale2, y + off * D, cur, D, cfg_.rms_norm_eps, stream, bw.norm2.dtype));
+                    x + off * D, bw.norm2.data, sh2, sc2, y + off * D, cur, D, cfg_.rms_norm_eps, stream, bw.norm2.dtype));
                 CMOSS_RETURN_IF_ERROR(run_linear(bw.ffn_up_gate, y + off * D, ffn_buf, cur, sc, stream));
                 if (options_.fuse_situ && bw.ffn_down.bypass_loras.empty()) {
                     CMOSS_RETURN_IF_ERROR(run_linear(bw.ffn_down, ffn_buf, y + off * D, cur, sc, stream, true));
@@ -871,7 +1412,21 @@ Status MossDiT::forward(
                     CMOSS_RETURN_IF_ERROR(cuda_ops::dit_situ_f32(ffn_buf, nullptr, ffn_act, cur, F, true, stream));
                     CMOSS_RETURN_IF_ERROR(run_linear(bw.ffn_down, ffn_act, y + off * D, cur, sc, stream));
                 }
-                CMOSS_RETURN_IF_ERROR(cuda_ops::gated_residual_add_f32(x + off * D, y + off * D, gate2, nullptr, cur, D, stream));
+                return cuda_ops::gated_residual_add_f32(x + off * D, y + off * D, gt2, nullptr, cur, D, stream);
+            };
+
+            for (int64_t off = 0; off < S_main; off += chunk_S) {
+                const int64_t cur = std::min(chunk_S, S_main - off);
+                CMOSS_RETURN_IF_ERROR(run_ffn_chunk(off, cur, shift2, scale2, gate2));
+            }
+            if (has_ref_no_kv) {
+                const float* ref_sh2 = mod_t0 + 3 * D;
+                const float* ref_sc2 = mod_t0 + 4 * D;
+                const float* ref_gt2 = mod_t0 + 5 * D;
+                for (int64_t off = S_main; off < S; off += chunk_S) {
+                    const int64_t cur = std::min(chunk_S, S - off);
+                    CMOSS_RETURN_IF_ERROR(run_ffn_chunk(off, cur, ref_sh2, ref_sc2, ref_gt2));
+                }
             }
         }
 
@@ -919,6 +1474,7 @@ Status MossDiT::forward(
             static_cast<size_t>(C * img_len) * sizeof(float),
             cudaMemcpyDeviceToHost, stream));
         CMOSS_CHECK_CUDA(cudaStreamSynchronize(stream));
+        CMOSS_RETURN_IF_ERROR(check_dit_cancel(cancel_flag));
     }
 
     return Status::Ok();

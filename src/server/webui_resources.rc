@@ -16,6 +16,7 @@ IDR_WEB_FAVICON_PNG        RCDATA "web/favicon.png"
 IDR_WEB_FAVICON_ICO        RCDATA "installer/assets/cmoss.ico"
 IDR_WEB_LAYOUT_COMPILER_JS RCDATA "web/js/layout_compiler.js"
 IDR_WEB_DESIGN_STUDIO_JS   RCDATA "web/js/design_studio.js"
+IDR_WEB_EDIT_STUDIO_JS     RCDATA "web/js/edit_studio.js"
 
 IDR_QWEN35_TOKENIZER       RCDATA "third_party/qwen35/tokenizer.json.xpress"
 IDR_QWEN35_LICENSE         RCDATA "third_party/qwen35/LICENSE.txt"

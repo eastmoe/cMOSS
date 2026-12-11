@@ -137,6 +137,7 @@ namespace cMOSS.Installer.Setup
             Directory.CreateDirectory(Path.Combine(modelsDir, "text_encoders"));
             Directory.CreateDirectory(Path.Combine(modelsDir, "vae"));
             Directory.CreateDirectory(Path.Combine(modelsDir, "loras"));
+            Directory.CreateDirectory(Path.Combine(modelsDir, "edit_loras"));
             Directory.CreateDirectory(outputsDir);
 
             ct.ThrowIfCancellationRequested();

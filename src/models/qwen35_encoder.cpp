@@ -154,7 +154,8 @@ Status Qwen35Encoder::load(
     VramArena& arena,
     PinnedStagingPool& staging,
     cudaStream_t stream,
-    const std::string& model_revision) {
+    const std::string& model_revision,
+    const std::atomic<bool>* cancel_flag) {
     ScopedTimer timer;
     auto gemm_res = GemmContext::create();
     if (!gemm_res.ok()) return gemm_res.status();
@@ -210,6 +211,9 @@ Status Qwen35Encoder::load(
     const int64_t kv_dim = cfg_.num_kv_heads * cfg_.head_dim; // 1024
 
     for (int i = 0; i < cfg_.num_hidden_layers; ++i) {
+        if (cancel_flag && cancel_flag->load(std::memory_order_relaxed)) {
+            return Status::Error(ErrorCode::Cancelled, "Text encoder loading cancelled");
+        }
         const std::string p = "model.language_model.layers." + std::to_string(i) + ".";
         LayerWeights& lw = layers_[static_cast<size_t>(i)];
         lw.is_full_attention = ((i + 1) % 4 == 0);

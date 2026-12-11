@@ -15,7 +15,13 @@ import {
   parseImportedLayoutJson,
   validateDesignForCompile,
 } from './layout_compiler.js';
-import { state } from './state.js';
+import { analyzeChinesePromptRisk, state } from './state.js';
+
+function updateDesignCjkWarning(bannerId, text) {
+  const banner = document.getElementById(bannerId);
+  if (!banner) return;
+  banner.classList.toggle('is-hidden', !analyzeChinesePromptRisk(text).risky);
+}
 
 const LOCAL_STORAGE_KEY = 'cmoss_designs_v1';
 const MAX_HISTORY = 50;
@@ -936,6 +942,7 @@ function renderInspectorFields() {
   document.getElementById('design-edit-h').value = String(activeDesign.height);
   document.getElementById('design-res-badge').textContent = `${activeDesign.width} × ${activeDesign.height}`;
   document.getElementById('design-summary-caption').value = activeDesign.summary.caption;
+  updateDesignCjkWarning('design-summary-cjk-warning', activeDesign.summary.caption);
 
   document.querySelectorAll('#design-canvas-type-group .design-seg-btn').forEach((btn) => {
     btn.classList.toggle('is-active', btn.dataset.canvas === activeDesign.summary.canvas);
@@ -1233,6 +1240,7 @@ function openRegionEditor(itemId) {
   const backdrop = document.getElementById('region-editor-backdrop');
   document.getElementById('region-text-input').value = item.text || '';
   document.getElementById('region-caption-input').value = item.caption || '';
+  updateDesignCjkWarning('region-caption-cjk-warning', item.caption || '');
   document.getElementById('region-tags-input').value = '';
   document.getElementById('region-palette-input').value = '';
 
@@ -1666,7 +1674,11 @@ function bindEvents() {
   document.getElementById('design-summary-caption').addEventListener('input', (e) => {
     if (!activeDesign) return;
     activeDesign.summary.caption = e.target.value;
+    updateDesignCjkWarning('design-summary-cjk-warning', e.target.value);
     setDirty(true);
+  });
+  document.getElementById('region-caption-input').addEventListener('input', (e) => {
+    updateDesignCjkWarning('region-caption-cjk-warning', e.target.value);
   });
 
   document.querySelectorAll('#design-canvas-type-group .design-seg-btn').forEach((btn) => {

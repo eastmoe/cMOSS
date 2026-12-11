@@ -78,6 +78,49 @@ Status vae_postprocess_to_rgb8(
     int64_t num_pixels,
     cudaStream_t stream);
 
+// Maps [0, 255] uint8 RGB to [-1, 1] NHWC float32.
+Status vae_preprocess_rgb8_to_nhwc_f32(
+    const uint8_t* rgb8,
+    float* out_nhwc,
+    int64_t total_elems,
+    cudaStream_t stream);
+
+// Strip-chunked 3x3 stride-2 downsample im2col in NHWC with asymmetric right/bottom zero-padding
+// matching PyTorch F.pad(x, (0, 1, 0, 1)) + Conv2d(k=3, stride=2, padding=0).
+Status vae_im2col_3x3_downsample_nhwc_to_f16_scaled(
+    const float* x_nhwc,
+    void* col_f16,
+    float* row_scales,
+    int64_t H_in,
+    int64_t W_in,
+    int64_t C_in,
+    int64_t row_start,
+    int64_t strip_h,
+    cudaStream_t stream);
+
+Status vae_im2col_3x3_downsample_nhwc_f32(
+    const float* x_nhwc,
+    float* col_f32,
+    int64_t H_in,
+    int64_t W_in,
+    int64_t C_in,
+    int64_t row_start,
+    int64_t strip_h,
+    cudaStream_t stream);
+
+// Takes posterior moments NHWC [2*H_lat, 2*W_lat, moments_channels], extracts the first 32 mean
+// channels, 2x2 patchifies to 128 channels, and normalizes with bn.running_mean / bn.running_var.
+Status vae_patchify_bn_norm_to_nchw_f32(
+    const float* moments_nhwc,
+    int64_t moments_channels,
+    const float* bn_mean,
+    const float* bn_var,
+    float bn_eps,
+    float* out_latent_nchw,
+    int64_t H_lat,
+    int64_t W_lat,
+    cudaStream_t stream);
+
 // Shared chunked GEMM attention helpers (used by Flux2VaeDecoder mid.attn_1 and MossDiT for S >= 1024).
 Status extract_head_absmax_f32(
     const float* src,

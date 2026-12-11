@@ -17,9 +17,11 @@ namespace {
 
 std::string stage_to_string(PipelineStage stage) {
     switch (stage) {
-        case PipelineStage::LoadingTextEncoder: return "loading_te";
+        case PipelineStage::EncodingReferenceImages: return "encoding_refs";
+        case PipelineStage::LoadingTextEncoder:      return "loading_te";
         case PipelineStage::EncodingPrompts:    return "encoding_prompts";
         case PipelineStage::LoadingDiT:         return "loading_dit";
+        case PipelineStage::PreparingReferenceCache: return "preparing_ref_cache";
         case PipelineStage::Sampling:           return "sampling";
         case PipelineStage::LoadingVAE:         return "loading_vae";
         case PipelineStage::DecodingVAE:        return "decoding_vae";
@@ -30,9 +32,11 @@ std::string stage_to_string(PipelineStage stage) {
 
 std::string stage_to_label(PipelineStage stage) {
     switch (stage) {
-        case PipelineStage::LoadingTextEncoder: return "加载 Qwen3.5-9B 文本编码器";
+        case PipelineStage::EncodingReferenceImages: return "VAE 编码参考图像";
+        case PipelineStage::LoadingTextEncoder:      return "加载 Qwen3.5-9B 文本编码器";
         case PipelineStage::EncodingPrompts:    return "编码提示词特征";
         case PipelineStage::LoadingDiT:         return "加载 MOSS-Image 5B DiT";
+        case PipelineStage::PreparingReferenceCache: return "构建参考图像缓存";
         case PipelineStage::Sampling:           return "Flow Matching 扩散采样";
         case PipelineStage::LoadingVAE:         return "加载 FLUX.2 VAE";
         case PipelineStage::DecodingVAE:        return "VAE 解码高分辨率图像";
@@ -47,7 +51,7 @@ std::string format_sse_frame(const std::string& event_name, const nlohmann::json
     out += "event: ";
     out += event_name;
     out += "\ndata: ";
-    out += payload.dump();
+    out += payload.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace);
     out += "\n\n";
     return out;
 }
@@ -267,17 +271,16 @@ Result<JobSubmitResponse> JobManager::submit(const GenerateRequest& req, bool pr
 
         jobs_[job->job_id] = job;
         job_order_.push_back(job->job_id);
+        push_event(job, "queued", {
+            {"job_id", job->job_id},
+            {"seed", req.sampling.seed},
+            {"width", align_resolution_32(req.width)},
+            {"height", align_resolution_32(req.height)},
+            {"steps", req.sampling.steps}
+        });
         pending_queue_.push_back(job);
         prune_old_jobs_locked();
     }
-
-    push_event(job, "queued", {
-        {"job_id", job->job_id},
-        {"seed", req.sampling.seed},
-        {"width", align_resolution_32(req.width)},
-        {"height", align_resolution_32(req.height)},
-        {"steps", req.sampling.steps}
-    });
 
     queue_cv_.notify_one();
 
@@ -291,27 +294,30 @@ Result<JobSubmitResponse> JobManager::submit(const GenerateRequest& req, bool pr
 }
 
 bool JobManager::cancel(const std::string& job_id) {
+    std::lock_guard<std::mutex> lock(queue_mutex_);
     std::shared_ptr<JobRecord> target;
-    bool cancelled_any = false;
-    {
-        std::lock_guard<std::mutex> lock(queue_mutex_);
-        if (!job_id.empty()) {
-            auto it = jobs_.find(job_id);
-            if (it != jobs_.end()) {
-                target = it->second;
-            }
-        } else if (active_job_) {
-            target = active_job_;
-        } else if (!pending_queue_.empty()) {
-            target = pending_queue_.back();
+    if (!job_id.empty()) {
+        auto it = jobs_.find(job_id);
+        if (it != jobs_.end()) {
+            target = it->second;
         }
-
-        if (target) {
-            target->cancel_requested.store(true, std::memory_order_relaxed);
-            cancelled_any = true;
-        }
+    } else if (active_job_) {
+        target = active_job_;
+    } else if (!pending_queue_.empty()) {
+        target = pending_queue_.back();
     }
-    return cancelled_any;
+    if (!target) return false;
+    {
+        std::lock_guard<std::mutex> job_lock(target->mutex);
+        if (target->finished) return false;
+        target->cancel_requested.store(true, std::memory_order_relaxed);
+    }
+    const auto pending = std::find(pending_queue_.begin(), pending_queue_.end(), target);
+    if (pending != pending_queue_.end()) {
+        pending_queue_.erase(pending);
+        push_event(target, "cancelled", {{"job_id", target->job_id}, {"message", "任务已取消"}}, true);
+    }
+    return true;
 }
 
 void JobManager::push_event(
@@ -321,10 +327,11 @@ void JobManager::push_event(
     bool mark_finished) {
     {
         std::lock_guard<std::mutex> lock(job->mutex);
-        job->events.push_back(SseEvent{std::move(name), std::move(data)});
         if (mark_finished) {
+            job->status = name;
             job->finished = true;
         }
+        job->events.push_back(SseEvent{std::move(name), std::move(data)});
     }
     job->cv.notify_all();
 }
@@ -335,8 +342,9 @@ void JobManager::prune_old_jobs_locked() {
         const std::string& oldest_id = job_order_.front();
         auto it = jobs_.find(oldest_id);
         if (it != jobs_.end()) {
-            std::lock_guard<std::mutex> jlock(it->second->mutex);
-            if (!it->second->finished) break;
+            const auto job = it->second;
+            std::lock_guard<std::mutex> jlock(job->mutex);
+            if (!job->finished) break;
             jobs_.erase(it);
         }
         job_order_.pop_front();
@@ -370,10 +378,6 @@ void JobManager::worker_loop() {
 
 void JobManager::execute_job(const std::shared_ptr<JobRecord>& job) {
     if (job->cancel_requested.load(std::memory_order_relaxed)) {
-        {
-            std::lock_guard<std::mutex> lock(job->mutex);
-            job->status = "cancelled";
-        }
         push_event(job, "cancelled", {{"job_id", job->job_id}, {"message", "任务已取消"}}, true);
         return;
     }
@@ -481,19 +485,11 @@ void JobManager::execute_job(const std::shared_ptr<JobRecord>& job) {
 
     if (!st.ok()) {
         if (st.code() == ErrorCode::Cancelled || job->cancel_requested.load(std::memory_order_relaxed)) {
-            {
-                std::lock_guard<std::mutex> lock(job->mutex);
-                job->status = "cancelled";
-            }
             push_event(job, "cancelled", {
                 {"job_id", job->job_id},
                 {"message", "已中断当前生成任务"}
             }, true);
         } else {
-            {
-                std::lock_guard<std::mutex> lock(job->mutex);
-                job->status = "error";
-            }
             CMOSS_LOG_ERROR("Job ", job->job_id, " failed: ", st.to_string());
             push_event(job, "error", {
                 {"job_id", job->job_id},
@@ -512,11 +508,6 @@ void JobManager::execute_job(const std::shared_ptr<JobRecord>& job) {
             meta_json = nlohmann::json::parse(result.cmoss_meta_json);
         } catch (...) {
         }
-    }
-
-    {
-        std::lock_guard<std::mutex> lock(job->mutex);
-        job->status = "completed";
     }
 
     push_event(job, "completed", {

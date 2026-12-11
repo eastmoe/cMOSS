@@ -1,13 +1,19 @@
 #include <httplib/httplib.h>
 
 #include "cmoss/server/http_server.hpp"
+#include "cmoss/server/ai_polish_client.hpp"
 #include "cmoss/server/mhtml_parser.hpp"
+#include "cmoss/format/lora.hpp"
+#include "cmoss/format/png_io.hpp"
 #include "cmoss/core/version.hpp"
 #include "cmoss/core/logger.hpp"
+
+#include <windows.h>
 
 #include <algorithm>
 #include <atomic>
 #include <cctype>
+#include <cmath>
 #include <filesystem>
 #include <fstream>
 #include <mutex>
@@ -27,6 +33,10 @@ std::string read_file_bytes(const std::string& path) {
     return oss.str();
 }
 
+std::string dump_json_safe(const nlohmann::json& j, int indent = -1) {
+    return j.dump(indent, ' ', false, nlohmann::json::error_handler_t::replace);
+}
+
 void set_json_error(httplib::Response& res, int status, const std::string& code, const std::string& message) {
     nlohmann::json j = {
         {"error", true},
@@ -34,12 +44,258 @@ void set_json_error(httplib::Response& res, int status, const std::string& code,
         {"message", message}
     };
     res.status = status;
-    res.set_content(j.dump(), "application/json; charset=utf-8");
+    res.set_content(dump_json_safe(j), "application/json; charset=utf-8");
+}
+
+bool is_valid_utf8_strict(std::string_view s) {
+    size_t i = 0;
+    while (i < s.size()) {
+        const unsigned char b0 = static_cast<unsigned char>(s[i]);
+        if (b0 <= 0x7F) {
+            ++i;
+            continue;
+        }
+        if (b0 >= 0xC2 && b0 <= 0xDF) {
+            if (i + 1 >= s.size()) return false;
+            const unsigned char b1 = static_cast<unsigned char>(s[i + 1]);
+            if ((b1 & 0xC0) != 0x80) return false;
+            i += 2;
+            continue;
+        }
+        if (b0 >= 0xE0 && b0 <= 0xEF) {
+            if (i + 2 >= s.size()) return false;
+            const unsigned char b1 = static_cast<unsigned char>(s[i + 1]);
+            const unsigned char b2 = static_cast<unsigned char>(s[i + 2]);
+            if ((b1 & 0xC0) != 0x80 || (b2 & 0xC0) != 0x80) return false;
+            if (b0 == 0xE0 && b1 < 0xA0) return false; // overlong
+            if (b0 == 0xED && b1 >= 0xA0) return false; // UTF-16 surrogate
+            i += 3;
+            continue;
+        }
+        if (b0 >= 0xF0 && b0 <= 0xF4) {
+            if (i + 3 >= s.size()) return false;
+            const unsigned char b1 = static_cast<unsigned char>(s[i + 1]);
+            const unsigned char b2 = static_cast<unsigned char>(s[i + 2]);
+            const unsigned char b3 = static_cast<unsigned char>(s[i + 3]);
+            if ((b1 & 0xC0) != 0x80 || (b2 & 0xC0) != 0x80 || (b3 & 0xC0) != 0x80) return false;
+            if (b0 == 0xF0 && b1 < 0x90) return false; // overlong
+            if (b0 == 0xF4 && b1 >= 0x90) return false; // > U+10FFFF
+            i += 4;
+            continue;
+        }
+        return false;
+    }
+    return true;
+}
+
+bool wide_to_utf8_win(const wchar_t* data, int len, std::string& out_utf8) {
+    out_utf8.clear();
+    if (len == 0) return true;
+    const int needed = WideCharToMultiByte(CP_UTF8, 0, data, len, nullptr, 0, nullptr, nullptr);
+    if (needed <= 0) return false;
+    out_utf8.resize(static_cast<size_t>(needed));
+    const int written = WideCharToMultiByte(CP_UTF8, 0, data, len, out_utf8.data(), needed, nullptr, nullptr);
+    return written == needed;
+}
+
+bool decode_codepage_to_utf8(std::string_view raw, UINT cp, bool strict, std::string& out_utf8) {
+    out_utf8.clear();
+    if (raw.empty()) return true;
+    DWORD flags = strict ? MB_ERR_INVALID_CHARS : 0;
+    int wlen = MultiByteToWideChar(cp, flags, raw.data(), static_cast<int>(raw.size()), nullptr, 0);
+    if (wlen <= 0 && strict && GetLastError() == ERROR_INVALID_FLAGS) {
+        // Some code pages (e.g. 28591 ISO-8859-1, 54936 GB18030) may reject MB_ERR_INVALID_CHARS.
+        wlen = MultiByteToWideChar(cp, 0, raw.data(), static_cast<int>(raw.size()), nullptr, 0);
+    }
+    if (wlen <= 0) return false;
+    std::wstring ws(static_cast<size_t>(wlen), L'\0');
+    int written = MultiByteToWideChar(cp, flags, raw.data(), static_cast<int>(raw.size()), ws.data(), wlen);
+    if (written <= 0 && strict && GetLastError() == ERROR_INVALID_FLAGS) {
+        written = MultiByteToWideChar(cp, 0, raw.data(), static_cast<int>(raw.size()), ws.data(), wlen);
+    }
+    if (written <= 0) return false;
+    return wide_to_utf8_win(ws.data(), written, out_utf8);
+}
+
+bool decode_utf16_to_utf8(std::string_view raw, bool big_endian, std::string& out_utf8) {
+    out_utf8.clear();
+    if (raw.size() % 2 != 0) return false;
+    const size_t wcount = raw.size() / 2;
+    if (wcount == 0) return true;
+    std::wstring ws(wcount, L'\0');
+    for (size_t i = 0; i < wcount; ++i) {
+        const uint16_t b0 = static_cast<unsigned char>(raw[i * 2]);
+        const uint16_t b1 = static_cast<unsigned char>(raw[i * 2 + 1]);
+        ws[i] = static_cast<wchar_t>(big_endian ? ((b0 << 8) | b1) : (b0 | (b1 << 8)));
+    }
+    return wide_to_utf8_win(ws.data(), static_cast<int>(ws.size()), out_utf8);
+}
+
+std::string extract_charset_lower(std::string_view content_type) {
+    auto trim = [](std::string_view sv) -> std::string_view {
+        while (!sv.empty() && (sv.front() == ' ' || sv.front() == '\t' || sv.front() == '\r' || sv.front() == '\n')) {
+            sv.remove_prefix(1);
+        }
+        while (!sv.empty() && (sv.back() == ' ' || sv.back() == '\t' || sv.back() == '\r' || sv.back() == '\n')) {
+            sv.remove_suffix(1);
+        }
+        return sv;
+    };
+    auto to_lower = [](std::string_view sv) -> std::string {
+        std::string out(sv);
+        for (char& c : out) {
+            if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+        }
+        return out;
+    };
+
+    size_t pos = 0;
+    while (pos < content_type.size()) {
+        const size_t semi = content_type.find(';', pos);
+        if (semi == std::string_view::npos) break;
+        const size_t next_semi = content_type.find(';', semi + 1);
+        const std::string_view part = trim(
+            next_semi == std::string_view::npos
+                ? content_type.substr(semi + 1)
+                : content_type.substr(semi + 1, next_semi - (semi + 1)));
+        const size_t eq = part.find('=');
+        if (eq != std::string_view::npos) {
+            const std::string key = to_lower(trim(part.substr(0, eq)));
+            if (key == "charset") {
+                std::string_view val = trim(part.substr(eq + 1));
+                if (val.size() >= 2 && ((val.front() == '"' && val.back() == '"') ||
+                                        (val.front() == '\'' && val.back() == '\''))) {
+                    val = val.substr(1, val.size() - 2);
+                }
+                return to_lower(trim(val));
+            }
+        }
+        pos = semi + 1;
+    }
+    return {};
+}
+
+bool parse_json_request_body(const httplib::Request& req, nlohmann::json& out_json, std::string& out_error) {
+    std::string_view body(req.body);
+
+    // 1. BOM handling
+    if (body.size() >= 3 &&
+        static_cast<unsigned char>(body[0]) == 0xEF &&
+        static_cast<unsigned char>(body[1]) == 0xBB &&
+        static_cast<unsigned char>(body[2]) == 0xBF) {
+        body.remove_prefix(3);
+    } else if (body.size() >= 2 &&
+               static_cast<unsigned char>(body[0]) == 0xFF &&
+               static_cast<unsigned char>(body[1]) == 0xFE) {
+        std::string utf8;
+        if (!decode_utf16_to_utf8(body.substr(2), false, utf8)) {
+            out_error = "Invalid UTF-16LE JSON request body";
+            return false;
+        }
+        try {
+            out_json = nlohmann::json::parse(utf8);
+            return true;
+        } catch (const std::exception& e) {
+            out_error = std::string("Invalid JSON: ") + e.what();
+            return false;
+        }
+    } else if (body.size() >= 2 &&
+               static_cast<unsigned char>(body[0]) == 0xFE &&
+               static_cast<unsigned char>(body[1]) == 0xFF) {
+        std::string utf8;
+        if (!decode_utf16_to_utf8(body.substr(2), true, utf8)) {
+            out_error = "Invalid UTF-16BE JSON request body";
+            return false;
+        }
+        try {
+            out_json = nlohmann::json::parse(utf8);
+            return true;
+        } catch (const std::exception& e) {
+            out_error = std::string("Invalid JSON: ") + e.what();
+            return false;
+        }
+    }
+
+    // 2. Explicit Content-Type charset handling
+    const std::string ct = req.get_header_value("Content-Type");
+    const std::string charset = extract_charset_lower(ct);
+    if (!charset.empty() && charset != "utf-8" && charset != "utf8") {
+        std::string utf8;
+        bool ok = false;
+        if (charset == "utf-16le") {
+            ok = decode_utf16_to_utf8(body, false, utf8);
+        } else if (charset == "utf-16be") {
+            ok = decode_utf16_to_utf8(body, true, utf8);
+        } else {
+            UINT cp = 0;
+            if (charset == "gbk" || charset == "gb2312" || charset == "cp936") cp = 936;
+            else if (charset == "gb18030") cp = 54936;
+            else if (charset == "windows-1252" || charset == "cp1252") cp = 1252;
+            else if (charset == "iso-8859-1" || charset == "latin1" || charset == "latin-1") cp = 28591;
+            else if (charset == "shift_jis" || charset == "sjis" || charset == "cp932") cp = 932;
+            else if (charset == "big5" || charset == "cp950") cp = 950;
+            else if (charset == "euc-kr" || charset == "cp949") cp = 949;
+            if (cp != 0) {
+                ok = decode_codepage_to_utf8(body, cp, false, utf8);
+            }
+        }
+        if (!ok) {
+            out_error = "Unsupported or invalid request charset: " + charset;
+            return false;
+        }
+        try {
+            out_json = nlohmann::json::parse(utf8);
+            return true;
+        } catch (const std::exception& e) {
+            out_error = std::string("Invalid JSON: ") + e.what();
+            return false;
+        }
+    }
+
+    // 3. Fast path: valid UTF-8
+    if (is_valid_utf8_strict(body)) {
+        try {
+            out_json = nlohmann::json::parse(body.begin(), body.end());
+            return true;
+        } catch (const std::exception& e) {
+            out_error = std::string("Invalid JSON: ") + e.what();
+            return false;
+        }
+    }
+
+    // 4. Non-UTF-8 fallback: probe CP_ACP, then Windows-1252 (common PowerShell 5.1 / Latin-1 default)
+    const UINT acp = GetACP();
+    if (acp != CP_UTF8) {
+        std::string utf8_acp;
+        if (decode_codepage_to_utf8(body, acp, true, utf8_acp)) {
+            try {
+                out_json = nlohmann::json::parse(utf8_acp);
+                CMOSS_LOG_WARN("Decoded non-UTF-8 JSON request body using CP_ACP (", acp, ") on ", req.path);
+                return true;
+            } catch (...) {
+            }
+        }
+    }
+    if (acp != 1252) {
+        std::string utf8_1252;
+        if (decode_codepage_to_utf8(body, 1252, true, utf8_1252)) {
+            try {
+                out_json = nlohmann::json::parse(utf8_1252);
+                CMOSS_LOG_WARN("Decoded non-UTF-8 JSON request body using Windows-1252 on ", req.path);
+                return true;
+            } catch (...) {
+            }
+        }
+    }
+
+    out_error = "Invalid JSON encoding: request body is not valid UTF-8 (please send UTF-8 encoded JSON)";
+    return false;
 }
 
 bool parse_generate_request(
     const nlohmann::json& j,
     const ModelRegistry& registry,
+    const GalleryStore& gallery,
     GenerateRequest& out_req,
     bool& out_preview_enabled,
     std::string& out_error) {
@@ -83,8 +339,9 @@ bool parse_generate_request(
     out_req.width = align_resolution_32(j.value("width", 1024));
     out_req.height = align_resolution_32(j.value("height", 1024));
 
-    out_req.sampling.steps = std::clamp(j.value("steps", 20), 1, 100);
-    out_req.sampling.cfg_desc = std::clamp(j.value("cfg_desc", j.value("cfg", 4.0f)), 0.0f, 30.0f);
+    out_req.sampling.steps = std::clamp(j.value("steps", out_req.sampling.steps), 1, 100);
+    out_req.sampling.cfg_desc = std::clamp(
+        j.value("cfg_desc", j.value("cfg", out_req.sampling.cfg_desc)), 0.0f, 30.0f);
     out_req.sampling.cfg_qual = std::clamp(j.value("cfg_qual", 1.0f), 0.0f, 30.0f);
     out_req.sampling.use_dual_cfg = j.value("use_dual_cfg", false);
 
@@ -121,6 +378,7 @@ bool parse_generate_request(
     }
 
     if (j.contains("skip_layers") && j["skip_layers"].is_array()) {
+        out_req.sampling.skip_layers.clear();
         for (const auto& item : j["skip_layers"]) {
             if (item.is_number_integer()) {
                 const int sk = item.get<int>();
@@ -133,9 +391,8 @@ bool parse_generate_request(
             out_req.sampling.skip_layers.end());
     } else if (j.contains("skip_layer") && j["skip_layer"].is_number_integer()) {
         const int sk = j["skip_layer"].get<int>();
-        if (sk > 0) {
-            out_req.sampling.skip_layers = {sk};
-        }
+        out_req.sampling.skip_layers.clear();
+        if (sk > 0) out_req.sampling.skip_layers.push_back(sk);
     }
 
     const std::string vae_prec = j.value("vae_precision", std::string("mixed"));
@@ -168,6 +425,133 @@ bool parse_generate_request(
             spec.strength = item.value("strength", 1.0f);
             out_req.loras.push_back(std::move(spec));
         }
+    }
+
+    const std::string mode_str = j.value("mode", std::string("t2i"));
+    if (mode_str != "t2i" && mode_str != "edit") {
+        out_error = "Invalid mode (expected 't2i' or 'edit'): " + mode_str;
+        return false;
+    }
+    out_req.mode = mode_str;
+    out_req.edit_purpose = j.value("edit_purpose", std::string{});
+
+    if (j.contains("edit_lora") && j["edit_lora"].is_object()) {
+        const auto& el = j["edit_lora"];
+        const std::string eid = el.value("id", el.value("path", std::string{}));
+        const bool from_regular = el.value("from_regular_loras", false);
+        if (!eid.empty()) {
+            const std::string resolved = registry.resolve_edit_lora_path(eid, from_regular);
+            if (resolved.empty()) {
+                out_error = "Edit LoRA not found: " + eid;
+                return false;
+            }
+            out_req.edit_lora.path = resolved;
+            out_req.edit_lora.strength = std::clamp(el.value("strength", 1.0f), -2.0f, 2.0f);
+        }
+    }
+
+    const std::string ef_str = j.value("edit_format", std::string("auto"));
+    if (ef_str == "ai_toolkit") {
+        out_req.edit_format = EditFormat::AiToolkit;
+    } else if (ef_str == "ai_toolkit_no_kv") {
+        out_req.edit_format = EditFormat::AiToolkitNoKvCache;
+    } else if (ef_str == "moss_image_edit") {
+        out_req.edit_format = EditFormat::MossImageEdit;
+    } else if (ef_str == "auto" || ef_str.empty()) {
+        out_req.edit_format = EditFormat::MossImageEdit;
+        if (!out_req.edit_lora.path.empty()) {
+            auto hdr = inspect_lora_header_meta(out_req.edit_lora.path);
+            if (hdr.ok() && hdr.value().adapter_format == "moss-edit-lora") {
+                out_req.edit_format = EditFormat::MossImageEdit;
+            } else {
+                std::string low_p = out_req.edit_lora.path;
+                for (char& c : low_p) {
+                    if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+                }
+                if (low_p.find("ostris") != std::string::npos ||
+                    low_p.find("ai-toolkit") != std::string::npos ||
+                    low_p.find("ai_toolkit") != std::string::npos) {
+                    out_req.edit_format = EditFormat::AiToolkit;
+                }
+            }
+        }
+    } else {
+        out_error = "Invalid edit_format: " + ef_str;
+        return false;
+    }
+
+    if (j.contains("reference_images") && j["reference_images"].is_array()) {
+        const auto& refs = j["reference_images"];
+        if (refs.size() > 4) {
+            out_error = "At most 4 reference images are supported";
+            return false;
+        }
+        for (size_t idx = 0; idx < refs.size(); ++idx) {
+            const auto& r = refs[idx];
+            if (!r.is_object()) {
+                out_error = "Each reference_images entry must be an object";
+                return false;
+            }
+            ReferenceImageInput ref_in;
+            if (r.contains("gallery_id") && r["gallery_id"].is_string() && !r["gallery_id"].get<std::string>().empty()) {
+                const std::string gid = r["gallery_id"].get<std::string>();
+                auto resolved = gallery.resolve_output_file(gid);
+                if (!resolved.ok()) {
+                    out_error = "Reference gallery image not found: " + gid;
+                    return false;
+                }
+                Status st = decode_image_file_rgb8(resolved.value(), ref_in.width, ref_in.height, ref_in.rgb8);
+                if (!st.ok()) {
+                    out_error = "Failed to decode reference gallery image (" + gid + "): " + st.message();
+                    return false;
+                }
+            } else if (r.contains("data_url") && r["data_url"].is_string() && !r["data_url"].get<std::string>().empty()) {
+                std::string raw_url = r["data_url"].get<std::string>();
+                std::string_view sv(raw_url);
+                if (sv.rfind("data:", 0) == 0) {
+                    const size_t comma = sv.find(',');
+                    if (comma == std::string_view::npos) {
+                        out_error = "Invalid data_url for reference image #" + std::to_string(idx + 1);
+                        return false;
+                    }
+                    sv.remove_prefix(comma + 1);
+                }
+                auto decoded = base64_decode(sv);
+                if (!decoded.ok()) {
+                    out_error = "Invalid base64 data for reference image #" + std::to_string(idx + 1);
+                    return false;
+                }
+                Status st = decode_image_rgb8(decoded.value().data(), decoded.value().size(), ref_in.width, ref_in.height, ref_in.rgb8);
+                if (!st.ok()) {
+                    out_error = "Failed to decode reference image #" + std::to_string(idx + 1) + ": " + st.message();
+                    return false;
+                }
+            } else {
+                out_error = "reference_images[" + std::to_string(idx) + "] must provide gallery_id or data_url";
+                return false;
+            }
+
+            if (ref_in.width <= 0 || ref_in.height <= 0 || ref_in.width > 8192 || ref_in.height > 8192) {
+                out_error = "Reference image dimensions out of range (1..8192)";
+                return false;
+            }
+            out_req.ref_images.push_back(std::move(ref_in));
+        }
+    }
+
+    if (!out_req.ref_images.empty() && out_req.mode == "t2i") {
+        out_req.mode = "edit";
+    }
+
+    const bool follow_ref_res = j.value("follow_ref_resolution", false);
+    if (follow_ref_res && !out_req.ref_images.empty()) {
+        const double rw = static_cast<double>(out_req.ref_images[0].width);
+        const double rh = static_cast<double>(out_req.ref_images[0].height);
+        const double area = rw * rh;
+        const double max_area = 1024.0 * 1024.0;
+        const double scale = (area > max_area) ? std::sqrt(max_area / area) : 1.0;
+        out_req.width = align_resolution_32(static_cast<int>(std::lround(rw * scale)));
+        out_req.height = align_resolution_32(static_cast<int>(std::lround(rh * scale)));
     }
 
     return true;
@@ -211,6 +595,19 @@ struct HttpServer::Impl {
     Impl(ModelRegistry& r, GalleryStore& g, JobManager& j, EmbeddedAssets& a, SystemControlCallbacks sc)
         : registry(r), gallery(g), jobs(j), assets(a), sys_ctrl(std::move(sc)) {
         svr.new_task_queue = [] { return new httplib::ThreadPool(16); };
+        svr.set_payload_max_length(64 * 1024 * 1024);
+        svr.set_exception_handler([](const httplib::Request& req, httplib::Response& res, std::exception_ptr ep) {
+            std::string msg = "Internal server error";
+            try {
+                if (ep) std::rethrow_exception(ep);
+            } catch (const std::exception& e) {
+                msg = e.what();
+            } catch (...) {
+                msg = "Unknown internal server error";
+            }
+            CMOSS_LOG_ERROR("Unhandled HTTP exception on ", req.path, ": ", msg);
+            set_json_error(res, 500, "InternalError", msg);
+        });
         register_routes();
     }
 
@@ -265,7 +662,7 @@ struct HttpServer::Impl {
                 {"enabled", sys_ctrl.ai_polish.enabled},
                 {"model", sys_ctrl.ai_polish.model}
             };
-            res.set_content(body.dump(), "application/json; charset=utf-8");
+            res.set_content(dump_json_safe(body), "application/json; charset=utf-8");
         });
 
         svr.Get("/api/system", [this](const httplib::Request&, httplib::Response& res) {
@@ -286,8 +683,11 @@ struct HttpServer::Impl {
                         {"te_dir", cfg.te_dir},
                         {"vae_dir", cfg.vae_dir},
                         {"lora_dir", cfg.lora_dir},
+                        {"edit_lora_dir", cfg.edit_lora_dir},
+                        {"default_edit_lora_path", cfg.default_edit_lora_path},
                         {"output_dir", cfg.output_dir}
                     }},
+                    {"edit_lora_count", registry.edit_lora_count()},
                     {"ai_polish", {
                         {"enabled", sys_ctrl.ai_polish.enabled},
                         {"model", sys_ctrl.ai_polish.model},
@@ -295,7 +695,7 @@ struct HttpServer::Impl {
                     }}
                 }}
             };
-            res.set_content(body.dump(), "application/json; charset=utf-8");
+            res.set_content(dump_json_safe(body), "application/json; charset=utf-8");
         });
 
         svr.Post("/api/system/clear-cache", [this](const httplib::Request&, httplib::Response& res) {
@@ -304,7 +704,7 @@ struct HttpServer::Impl {
                 {"cleared", true},
                 {"prompt_cache_entries", jobs.prompt_cache_entries()}
             };
-            res.set_content(body.dump(), "application/json; charset=utf-8");
+            res.set_content(dump_json_safe(body), "application/json; charset=utf-8");
         });
 
         svr.Post("/api/ai/polish", [this](const httplib::Request& req, httplib::Response& res) {
@@ -313,10 +713,9 @@ struct HttpServer::Impl {
                 return;
             }
             nlohmann::json j;
-            try {
-                j = nlohmann::json::parse(req.body);
-            } catch (const std::exception& e) {
-                set_json_error(res, 400, "ParseError", std::string("Invalid JSON: ") + e.what());
+            std::string parse_err;
+            if (!parse_json_request_body(req, j, parse_err)) {
+                set_json_error(res, 400, "ParseError", parse_err);
                 return;
             }
             if (!j.is_object()) {
@@ -346,7 +745,7 @@ struct HttpServer::Impl {
                 {"model", val.model},
                 {"elapsed_ms", val.elapsed_ms}
             };
-            res.set_content(out.dump(), "application/json; charset=utf-8");
+            res.set_content(dump_json_safe(out), "application/json; charset=utf-8");
         });
 
         svr.Post("/api/system/restart", [this](const httplib::Request&, httplib::Response& res) {
@@ -487,19 +886,22 @@ struct HttpServer::Impl {
 
         svr.Post("/api/generate", [this](const httplib::Request& req, httplib::Response& res) {
             nlohmann::json j;
-            try {
-                j = nlohmann::json::parse(req.body);
-            } catch (const std::exception& e) {
-                set_json_error(res, 400, "ParseError", std::string("Invalid JSON: ") + e.what());
+            std::string parse_err;
+            if (!parse_json_request_body(req, j, parse_err)) {
+                set_json_error(res, 400, "ParseError", parse_err);
                 return;
             }
 
             GenerateRequest gen_req;
             bool preview_enabled = true;
             std::string err;
-            if (!parse_generate_request(j, registry, gen_req, preview_enabled, err)) {
+            if (!parse_generate_request(j, registry, gallery, gen_req, preview_enabled, err)) {
                 set_json_error(res, 400, "InvalidArgument", err);
                 return;
+            }
+
+            if (needs_english_prose_rewrite(gen_req.positive_prompt, "positive")) {
+                CMOSS_LOG_WARN("Positive prompt contains long Chinese descriptive prose; MOSS-Image may render it as visible text. Consider English scene descriptions with quoted Chinese text.");
             }
 
             auto sub_res = jobs.submit(gen_req, preview_enabled);
@@ -516,7 +918,7 @@ struct HttpServer::Impl {
                 {"status", r.status}
             };
             res.status = 202;
-            res.set_content(out.dump(), "application/json; charset=utf-8");
+            res.set_content(dump_json_safe(out), "application/json; charset=utf-8");
         });
 
         svr.Get("/api/events", [this](const httplib::Request& req, httplib::Response& res) {
@@ -546,11 +948,17 @@ struct HttpServer::Impl {
         svr.Post("/api/cancel", [this](const httplib::Request& req, httplib::Response& res) {
             std::string job_id;
             if (!req.body.empty()) {
-                try {
-                    auto j = nlohmann::json::parse(req.body);
-                    job_id = j.value("job_id", std::string{});
-                } catch (...) {
+                nlohmann::json j;
+                std::string parse_err;
+                if (!parse_json_request_body(req, j, parse_err)) {
+                    set_json_error(res, 400, "ParseError", parse_err);
+                    return;
                 }
+                if (!j.is_object() || (j.contains("job_id") && !j["job_id"].is_string())) {
+                    set_json_error(res, 400, "InvalidArgument", "Expected an optional string job_id");
+                    return;
+                }
+                job_id = j.value("job_id", std::string{});
             } else if (req.has_param("job_id")) {
                 job_id = req.get_param_value("job_id");
             }
@@ -559,7 +967,7 @@ struct HttpServer::Impl {
                 {"cancelled", ok},
                 {"job_id", job_id}
             };
-            res.set_content(out.dump(), "application/json; charset=utf-8");
+            res.set_content(dump_json_safe(out), "application/json; charset=utf-8");
         });
 
         svr.Get("/api/gallery", [this](const httplib::Request& req, httplib::Response& res) {
@@ -575,7 +983,7 @@ struct HttpServer::Impl {
             if (req.has_param("q")) {
                 query = req.get_param_value("q");
             }
-            res.set_content(gallery.list_page(page, page_size, query).dump(), "application/json; charset=utf-8");
+            res.set_content(dump_json_safe(gallery.list_page(page, page_size, query)), "application/json; charset=utf-8");
         });
 
         svr.Delete("/api/gallery", [this](const httplib::Request& req, httplib::Response& res) {
@@ -639,15 +1047,14 @@ struct HttpServer::Impl {
                 const std::string ub = b.value("updated_at", std::string{});
                 return ua > ub;
             });
-            res.set_content(nlohmann::json({{"designs", std::move(list)}}).dump(), "application/json; charset=utf-8");
+            res.set_content(dump_json_safe(nlohmann::json({{"designs", std::move(list)}})), "application/json; charset=utf-8");
         });
 
         svr.Put("/api/designs", [this](const httplib::Request& req, httplib::Response& res) {
             nlohmann::json body;
-            try {
-                body = nlohmann::json::parse(req.body);
-            } catch (const std::exception& e) {
-                set_json_error(res, 400, "ParseError", std::string("Invalid JSON: ") + e.what());
+            std::string parse_err;
+            if (!parse_json_request_body(req, body, parse_err)) {
+                set_json_error(res, 400, "ParseError", parse_err);
                 return;
             }
             if (!body.is_object() || !body.contains("id") || !body["id"].is_string()) {
@@ -671,7 +1078,7 @@ struct HttpServer::Impl {
 
             const std::filesystem::path dst = dir / (id + ".json");
             const std::filesystem::path tmp = dir / (id + ".json.tmp");
-            const std::string serialized = body.dump(2);
+            const std::string serialized = dump_json_safe(body, 2);
             {
                 std::ofstream ofs(tmp, std::ios::binary | std::ios::trunc);
                 if (!ofs) {
@@ -690,7 +1097,7 @@ struct HttpServer::Impl {
                 set_json_error(res, 500, "IoError", "Failed to save design file");
                 return;
             }
-            res.set_content(nlohmann::json({{"saved", true}, {"design", body}}).dump(), "application/json; charset=utf-8");
+            res.set_content(dump_json_safe(nlohmann::json({{"saved", true}, {"design", body}})), "application/json; charset=utf-8");
         });
 
         svr.Delete("/api/designs", [this](const httplib::Request& req, httplib::Response& res) {

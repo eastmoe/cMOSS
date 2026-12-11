@@ -319,6 +319,133 @@ __global__ void vae_postprocess_to_rgb8_kernel(
     out_rgb8[idx] = static_cast<uint8_t>(lrintf(v * 255.0f));
 }
 
+__global__ void vae_preprocess_rgb8_to_nhwc_f32_kernel(
+    const uint8_t* __restrict__ rgb8,
+    float* __restrict__ out_nhwc,
+    int64_t total) {
+    const int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx >= total) return;
+    out_nhwc[idx] = static_cast<float>(rgb8[idx]) * (1.0f / 127.5f) - 1.0f;
+}
+
+__global__ void vae_im2col_3x3_downsample_nhwc_to_f16_scaled_kernel(
+    const float* __restrict__ x_nhwc,
+    __half* __restrict__ col_f16,
+    float* __restrict__ row_scales,
+    int64_t H_in,
+    int64_t W_in,
+    int64_t C_in,
+    int64_t row_start,
+    int64_t H_out,
+    int64_t W_out) {
+    __shared__ float smem[32];
+    const int64_t p = blockIdx.x;
+    const int64_t oy = row_start + (p / W_out);
+    const int64_t ox = p % W_out;
+    const int64_t K = 9 * C_in;
+
+    float local_max = 0.0f;
+    for (int64_t k = threadIdx.x; k < K; k += blockDim.x) {
+        const int64_t kk = k / C_in;
+        const int64_t ci = k % C_in;
+        const int64_t kh = kk / 3;
+        const int64_t kw = kk % 3;
+        const int64_t sy = oy * 2 + kh;
+        const int64_t sx = ox * 2 + kw;
+        float v = 0.0f;
+        if (sy < H_in && sx < W_in) {
+            v = x_nhwc[(sy * W_in + sx) * C_in + ci];
+        }
+        local_max = fmaxf(local_max, fabsf(v));
+    }
+
+    const float row_max = block_reduce_max(local_max, smem);
+    const float row_scale = (row_max > kFp16SafeMax) ? (row_max / kFp16SafeMax) : 1.0f;
+    const float inv_scale = 1.0f / row_scale;
+    if (threadIdx.x == 0 && row_scales) {
+        row_scales[p] = row_scale;
+    }
+
+    __half* dst = col_f16 + p * K;
+    for (int64_t k = threadIdx.x; k < K; k += blockDim.x) {
+        const int64_t kk = k / C_in;
+        const int64_t ci = k % C_in;
+        const int64_t kh = kk / 3;
+        const int64_t kw = kk % 3;
+        const int64_t sy = oy * 2 + kh;
+        const int64_t sx = ox * 2 + kw;
+        float v = 0.0f;
+        if (sy < H_in && sx < W_in) {
+            v = x_nhwc[(sy * W_in + sx) * C_in + ci];
+        }
+        dst[k] = __float2half(v * inv_scale);
+    }
+}
+
+__global__ void vae_im2col_3x3_downsample_nhwc_f32_kernel(
+    const float* __restrict__ x_nhwc,
+    float* __restrict__ col_f32,
+    int64_t H_in,
+    int64_t W_in,
+    int64_t C_in,
+    int64_t row_start,
+    int64_t strip_h,
+    int64_t W_out) {
+    const int64_t K = 9 * C_in;
+    const int64_t total = strip_h * W_out * K;
+    const int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx >= total) return;
+
+    const int64_t p = idx / K;
+    const int64_t k = idx % K;
+    const int64_t oy = row_start + (p / W_out);
+    const int64_t ox = p % W_out;
+    const int64_t kk = k / C_in;
+    const int64_t ci = k % C_in;
+    const int64_t kh = kk / 3;
+    const int64_t kw = kk % 3;
+    const int64_t sy = oy * 2 + kh;
+    const int64_t sx = ox * 2 + kw;
+
+    float v = 0.0f;
+    if (sy < H_in && sx < W_in) {
+        v = x_nhwc[(sy * W_in + sx) * C_in + ci];
+    }
+    col_f32[idx] = v;
+}
+
+__global__ void vae_patchify_bn_norm_to_nchw_kernel(
+    const float* __restrict__ moments_nhwc,
+    int64_t moments_channels,
+    const float* __restrict__ bn_mean,
+    const float* __restrict__ bn_var,
+    float bn_eps,
+    float* __restrict__ out_latent_nchw,
+    int64_t H_lat,
+    int64_t W_lat) {
+    const int64_t total = 128 * H_lat * W_lat;
+    const int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx >= total) return;
+
+    const int64_t HW_lat = H_lat * W_lat;
+    const int64_t ch = idx / HW_lat;
+    const int64_t rem = idx % HW_lat;
+    const int64_t i = rem / W_lat;
+    const int64_t j = rem % W_lat;
+
+    // ch = (c * 2 + pi) * 2 + pj
+    const int64_t c = ch >> 2;
+    const int64_t pi = (ch >> 1) & 1;
+    const int64_t pj = ch & 1;
+
+    const int64_t sy = i * 2 + pi;
+    const int64_t sx = j * 2 + pj;
+    const int64_t W_mom = W_lat * 2;
+    const float v = moments_nhwc[(sy * W_mom + sx) * moments_channels + c];
+    const float inv_std = rsqrtf(bn_var[ch] + bn_eps);
+    out_latent_nchw[idx] = (v - bn_mean[ch]) * inv_std;
+}
+
 __global__ void extract_head_absmax_kernel(
     const float* __restrict__ src,
     float* __restrict__ out_max_abs,
@@ -535,6 +662,77 @@ Status vae_postprocess_to_rgb8(
     if (total <= 0) return Status::Ok();
     const int blocks = static_cast<int>((total + 255) / 256);
     vae_postprocess_to_rgb8_kernel<<<blocks, 256, 0, stream>>>(dec_nhwc, out_rgb8, total);
+    CMOSS_CHECK_CUDA(cudaGetLastError());
+    return Status::Ok();
+}
+
+Status vae_preprocess_rgb8_to_nhwc_f32(
+    const uint8_t* rgb8,
+    float* out_nhwc,
+    int64_t total_elems,
+    cudaStream_t stream) {
+    if (total_elems <= 0) return Status::Ok();
+    const int blocks = static_cast<int>((total_elems + 255) / 256);
+    vae_preprocess_rgb8_to_nhwc_f32_kernel<<<blocks, 256, 0, stream>>>(rgb8, out_nhwc, total_elems);
+    CMOSS_CHECK_CUDA(cudaGetLastError());
+    return Status::Ok();
+}
+
+Status vae_im2col_3x3_downsample_nhwc_to_f16_scaled(
+    const float* x_nhwc,
+    void* col_f16,
+    float* row_scales,
+    int64_t H_in,
+    int64_t W_in,
+    int64_t C_in,
+    int64_t row_start,
+    int64_t strip_h,
+    cudaStream_t stream) {
+    const int64_t H_out = H_in / 2;
+    const int64_t W_out = W_in / 2;
+    const int64_t pixels = strip_h * W_out;
+    if (pixels <= 0) return Status::Ok();
+    vae_im2col_3x3_downsample_nhwc_to_f16_scaled_kernel<<<static_cast<unsigned int>(pixels), 256, 0, stream>>>(
+        x_nhwc, static_cast<__half*>(col_f16), row_scales, H_in, W_in, C_in, row_start, H_out, W_out);
+    CMOSS_CHECK_CUDA(cudaGetLastError());
+    return Status::Ok();
+}
+
+Status vae_im2col_3x3_downsample_nhwc_f32(
+    const float* x_nhwc,
+    float* col_f32,
+    int64_t H_in,
+    int64_t W_in,
+    int64_t C_in,
+    int64_t row_start,
+    int64_t strip_h,
+    cudaStream_t stream) {
+    const int64_t W_out = W_in / 2;
+    const int64_t K = 9 * C_in;
+    const int64_t total = strip_h * W_out * K;
+    if (total <= 0) return Status::Ok();
+    const int blocks = static_cast<int>((total + 255) / 256);
+    vae_im2col_3x3_downsample_nhwc_f32_kernel<<<blocks, 256, 0, stream>>>(
+        x_nhwc, col_f32, H_in, W_in, C_in, row_start, strip_h, W_out);
+    CMOSS_CHECK_CUDA(cudaGetLastError());
+    return Status::Ok();
+}
+
+Status vae_patchify_bn_norm_to_nchw_f32(
+    const float* moments_nhwc,
+    int64_t moments_channels,
+    const float* bn_mean,
+    const float* bn_var,
+    float bn_eps,
+    float* out_latent_nchw,
+    int64_t H_lat,
+    int64_t W_lat,
+    cudaStream_t stream) {
+    const int64_t total = 128 * H_lat * W_lat;
+    if (total <= 0) return Status::Ok();
+    const int blocks = static_cast<int>((total + 255) / 256);
+    vae_patchify_bn_norm_to_nchw_kernel<<<blocks, 256, 0, stream>>>(
+        moments_nhwc, moments_channels, bn_mean, bn_var, bn_eps, out_latent_nchw, H_lat, W_lat);
     CMOSS_CHECK_CUDA(cudaGetLastError());
     return Status::Ok();
 }

@@ -10,6 +10,7 @@
 
 #include "cmoss/core/gpu_runtime.hpp"
 
+#include <atomic>
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -47,7 +48,8 @@ public:
         VramArena& arena,
         PinnedStagingPool& staging,
         cudaStream_t stream = nullptr,
-        const std::string& model_revision = {});
+        const std::string& model_revision = {},
+        const std::atomic<bool>* cancel_flag = nullptr);
 
     Status encode_tokens(
         const std::vector<int32_t>& token_ids,

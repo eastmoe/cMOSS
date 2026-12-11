@@ -49,6 +49,7 @@ namespace cMOSS.Installer.Setup
         public string ManualTePath { get; set; }
         public string ManualVaePath { get; set; }
         public string ManualLoraDir { get; set; }
+        public string ManualEditLoraPath { get; set; }
 
         // Network & memory config
         public string Host { get; set; }
@@ -169,6 +170,7 @@ namespace cMOSS.Installer.Setup
                     ManualTePath = !string.IsNullOrEmpty(oldCfg.DefaultTePath) ? oldCfg.DefaultTePath : oldCfg.TeDir;
                     ManualVaePath = !string.IsNullOrEmpty(oldCfg.DefaultVaePath) ? oldCfg.DefaultVaePath : oldCfg.VaeDir;
                     ManualLoraDir = oldCfg.LoraDir;
+                    ManualEditLoraPath = !string.IsNullOrEmpty(oldCfg.DefaultEditLoraPath) ? oldCfg.DefaultEditLoraPath : oldCfg.EditLoraDir;
 
                     AiPolishEnabled = oldCfg.AiPolishEnabled;
                     AiPolishApiUrl = oldCfg.AiPolishApiUrl ?? "";
@@ -244,6 +246,7 @@ namespace cMOSS.Installer.Setup
             string defaultTeDir = Path.Combine(modelsRoot, "text_encoders");
             string defaultVaeDir = Path.Combine(modelsRoot, "vae");
             string defaultLoraDir = Path.Combine(modelsRoot, "loras");
+            string defaultEditLoraDir = Path.Combine(modelsRoot, "edit_loras");
 
             CmossConfig cfg = new CmossConfig
             {
@@ -258,6 +261,8 @@ namespace cMOSS.Installer.Setup
                 TeDir = defaultTeDir,
                 VaeDir = defaultVaeDir,
                 LoraDir = defaultLoraDir,
+                EditLoraDir = defaultEditLoraDir,
+                DefaultEditLoraPath = "",
                 AiPolishEnabled = AiPolishEnabled,
                 AiPolishApiUrl = (AiPolishApiUrl ?? "").Trim(),
                 AiPolishApiKey = (AiPolishApiKey ?? "").Trim(),
@@ -329,6 +334,21 @@ namespace cMOSS.Installer.Setup
                 {
                     cfg.LoraDir = defaultLoraDir;
                 }
+
+                if (!string.IsNullOrWhiteSpace(ManualEditLoraPath))
+                {
+                    string ep = ManualEditLoraPath.Trim();
+                    if (Directory.Exists(ep))
+                    {
+                        cfg.EditLoraDir = ep;
+                        cfg.DefaultEditLoraPath = "";
+                    }
+                    else if (File.Exists(ep))
+                    {
+                        cfg.EditLoraDir = defaultEditLoraDir;
+                        cfg.DefaultEditLoraPath = ep;
+                    }
+                }
             }
             else if (ModelMode == ModelConfigMode.AutoDownload)
             {
@@ -342,6 +362,8 @@ namespace cMOSS.Installer.Setup
                         cfg.DefaultTePath = f;
                     else if (low.Contains("\\vae\\") && string.IsNullOrEmpty(cfg.DefaultVaePath))
                         cfg.DefaultVaePath = f;
+                    else if (low.Contains("\\edit_loras\\") && string.IsNullOrEmpty(cfg.DefaultEditLoraPath))
+                        cfg.DefaultEditLoraPath = f;
                 }
             }
             // Skip mode uses default <InstallDir>\models\* directories already initialized above.

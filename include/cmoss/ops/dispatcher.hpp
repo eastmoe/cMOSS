@@ -43,7 +43,7 @@ struct DeviceInfo {
 
 using DiTFlashAttentionFn = Status (*)(
     const float* q, const float* k, const float* v, float* out,
-    void* packed, float* maxima, int seq, int heads, cudaStream_t stream);
+    void* packed, float* maxima, int query_len, int kv_len, int heads, cudaStream_t stream);
 
 struct OpTable {
     // M0 smoke & utility kernels

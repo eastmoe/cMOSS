@@ -123,6 +123,15 @@ namespace cMOSS.Installer.Setup
                 {
                     throw new InvalidOperationException("lora_dir mismatch: " + parsedCfg.LoraDir + " != " + expectedLora);
                 }
+                string expectedEditLora = Path.Combine(installDir, "models", "edit_loras");
+                if (!string.Equals(parsedCfg.EditLoraDir, expectedEditLora, StringComparison.OrdinalIgnoreCase))
+                {
+                    throw new InvalidOperationException("edit_lora_dir mismatch: " + parsedCfg.EditLoraDir + " != " + expectedEditLora);
+                }
+                if (!Directory.Exists(expectedEditLora))
+                {
+                    throw new DirectoryNotFoundException("edit_loras directory missing: " + expectedEditLora);
+                }
 
                 // 4b. Verify OpenAiPolishTester strict CoT filtering & URL normalization & INI round-trip
                 if (OpenAiPolishTester.NormalizeChatCompletionsUrl("https://api.openai.com/v1/") != "https://api.openai.com/v1/chat/completions")

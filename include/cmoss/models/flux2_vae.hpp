@@ -173,4 +173,132 @@ private:
     ConvWeights conv_out_;
 };
 
+class Flux2VaeEncoder {
+public:
+    explicit Flux2VaeEncoder(VaePrecision precision = VaePrecision::Mixed) : precision_(precision) {}
+
+    Status load(
+        const SafetensorsReader& reader,
+        VramArena& arena,
+        PinnedStagingPool& staging,
+        cudaStream_t stream = nullptr);
+
+    // Encodes tightly packed RGB uint8 [H_img, W_img, 3] (H_img % 16 == 0, W_img % 16 == 0)
+    // to normalized FLUX.2 latent [128, H_img / 16, W_img / 16] on host.
+    Status encode_rgb8(
+        const uint8_t* rgb8_host,
+        int64_t H_img,
+        int64_t W_img,
+        VramArena& arena,
+        std::vector<float>& out_latent_nchw,
+        cudaStream_t stream = nullptr) const;
+
+    size_t loaded_vram_bytes() const { return loaded_vram_bytes_; }
+    size_t loaded_tensor_count() const { return loaded_tensor_count_; }
+
+private:
+    struct NormWeights {
+        const float* weight = nullptr;
+        const float* bias = nullptr;
+        int64_t channels = 0;
+    };
+
+    struct ConvWeights {
+        const float* weight_f32 = nullptr;
+        const float* bias_f32 = nullptr;
+        bool sensitive = false;
+        int64_t out_channels = 0;
+        int64_t in_channels = 0;
+        int kernel_size = 3;
+    };
+
+    struct ResnetWeights {
+        NormWeights norm1;
+        ConvWeights conv1;
+        NormWeights norm2;
+        ConvWeights conv2;
+        bool has_shortcut = false;
+        ConvWeights nin_shortcut;
+    };
+
+    struct AttnWeights {
+        NormWeights norm;
+        ConvWeights q;
+        ConvWeights k;
+        ConvWeights v;
+        ConvWeights proj_out;
+    };
+
+    struct DownLevelWeights {
+        ResnetWeights blocks[2];
+        bool has_downsample = false;
+        ConvWeights downsample_conv;
+    };
+
+    Status run_conv3x3(
+        const ConvWeights& conv,
+        const float* x_nhwc,
+        float* y_nhwc,
+        const float* residual_nhwc,
+        int64_t H_in,
+        int64_t W_in,
+        VramArena& arena,
+        cudaStream_t stream) const;
+
+    Status run_conv3x3_downsample(
+        const ConvWeights& conv,
+        const float* x_nhwc,
+        float* y_nhwc,
+        int64_t H_in,
+        int64_t W_in,
+        VramArena& arena,
+        cudaStream_t stream) const;
+
+    Status run_conv1x1(
+        const ConvWeights& conv,
+        const float* x_nhwc,
+        float* y_nhwc,
+        const float* residual_nhwc,
+        int64_t num_pixels,
+        VramArena& arena,
+        cudaStream_t stream) const;
+
+    Status run_resnet(
+        const ResnetWeights& rb,
+        float* x_nhwc,
+        float*& out_nhwc,
+        int64_t H,
+        int64_t W,
+        double* stats_buf,
+        VramArena& arena,
+        cudaStream_t stream) const;
+
+    Status run_mid_attn(
+        const AttnWeights& attn,
+        float* x_nhwc,
+        int64_t H,
+        int64_t W,
+        double* stats_buf,
+        VramArena& arena,
+        cudaStream_t stream) const;
+
+    GemmContext gemm_;
+    VaePrecision precision_;
+    size_t loaded_vram_bytes_ = 0;
+    size_t loaded_tensor_count_ = 0;
+
+    const float* bn_mean_ = nullptr; // [128]
+    const float* bn_var_ = nullptr;  // [128]
+    float bn_eps_ = 1e-4f;
+
+    ConvWeights conv_in_;
+    DownLevelWeights down_[4];
+    ResnetWeights mid_block_1_;
+    AttnWeights mid_attn_1_;
+    ResnetWeights mid_block_2_;
+    NormWeights norm_out_;
+    ConvWeights conv_out_;
+    ConvWeights quant_conv_;
+};
+
 } // namespace cmoss

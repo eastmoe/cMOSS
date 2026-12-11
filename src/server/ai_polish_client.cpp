@@ -341,6 +341,219 @@ std::string extract_upstream_error(const std::string& body, int status_code) {
     return "HTTP " + std::to_string(status_code);
 }
 
+bool is_cjk_ideograph(uint32_t cp) {
+    return (cp >= 0x3400 && cp <= 0x4DBF) ||
+           (cp >= 0x4E00 && cp <= 0x9FFF) ||
+           (cp >= 0xF900 && cp <= 0xFAFF) ||
+           (cp >= 0x20000 && cp <= 0x2FA1F);
+}
+
+std::string strip_quoted_visible_spans(std::string_view text) {
+    std::string out;
+    out.reserve(text.size());
+
+    auto match_seq = [&](size_t pos, std::string_view seq) -> bool {
+        return pos + seq.size() <= text.size() && text.substr(pos, seq.size()) == seq;
+    };
+
+    struct QuotePair {
+        std::string_view open;
+        std::string_view close;
+    };
+    static constexpr QuotePair kQuotes[] = {
+        {"\"", "\""},
+        {"\xE2\x80\x9C", "\xE2\x80\x9D"}, // “ ... ”
+        {"\xE3\x80\x8C", "\xE3\x80\x8D"}, // 「 ... 」
+        {"\xE3\x80\x8E", "\xE3\x80\x8F"}, // 『 ... 』
+    };
+
+    size_t i = 0;
+    while (i < text.size()) {
+        bool stripped = false;
+        for (const auto& qp : kQuotes) {
+            if (!match_seq(i, qp.open)) continue;
+            size_t j = i + qp.open.size();
+            bool closed = false;
+            while (j < text.size()) {
+                if (text[j] == '\n' || text[j] == '\r') {
+                    break;
+                }
+                if (qp.open == "\"" && text[j] == '\\' && j + 1 < text.size()) {
+                    j += 2;
+                    continue;
+                }
+                if (match_seq(j, qp.close)) {
+                    i = j + qp.close.size();
+                    out.push_back(' ');
+                    closed = true;
+                    stripped = true;
+                    break;
+                }
+                ++j;
+            }
+            if (closed) break;
+        }
+        if (!stripped) {
+            out.push_back(text[i]);
+            ++i;
+        }
+    }
+    return out;
+}
+
+std::string extract_descriptive_prose(std::string_view text) {
+    const std::string trimmed = trim_ws(text);
+    if (!trimmed.empty() && trimmed.front() == '{') {
+        try {
+            const auto parsed = nlohmann::json::parse(trimmed);
+            if (parsed.is_object() && (parsed.contains("summary") || parsed.contains("items"))) {
+                std::string prose;
+                if (parsed.contains("summary") && parsed["summary"].is_object()) {
+                    const auto& sum = parsed["summary"];
+                    if (sum.contains("caption") && sum["caption"].is_string()) {
+                        prose += sum["caption"].get<std::string>();
+                        prose.push_back('\n');
+                    }
+                }
+                if (parsed.contains("items") && parsed["items"].is_array()) {
+                    for (const auto& item : parsed["items"]) {
+                        if (!item.is_object()) continue;
+                        if (item.contains("caption") && item["caption"].is_string()) {
+                            prose += item["caption"].get<std::string>();
+                            prose.push_back('\n');
+                        }
+                    }
+                }
+                return prose;
+            }
+        } catch (...) {
+        }
+    }
+    return strip_quoted_visible_spans(trimmed);
+}
+
+void count_cjk_and_latin(std::string_view s, int& out_cjk, int& out_latin) {
+    out_cjk = 0;
+    out_latin = 0;
+    size_t i = 0;
+    while (i < s.size()) {
+        const unsigned char b0 = static_cast<unsigned char>(s[i]);
+        if (b0 < 0x80) {
+            if ((b0 >= 'A' && b0 <= 'Z') || (b0 >= 'a' && b0 <= 'z')) {
+                ++out_latin;
+            }
+            ++i;
+            continue;
+        }
+        uint32_t cp = 0;
+        size_t len = 0;
+        if ((b0 & 0xE0) == 0xC0) {
+            cp = b0 & 0x1F;
+            len = 2;
+        } else if ((b0 & 0xF0) == 0xE0) {
+            cp = b0 & 0x0F;
+            len = 3;
+        } else if ((b0 & 0xF8) == 0xF0) {
+            cp = b0 & 0x07;
+            len = 4;
+        } else {
+            ++i;
+            continue;
+        }
+        if (i + len > s.size()) break;
+        bool valid = true;
+        for (size_t k = 1; k < len; ++k) {
+            const unsigned char bk = static_cast<unsigned char>(s[i + k]);
+            if ((bk & 0xC0) != 0x80) {
+                valid = false;
+                break;
+            }
+            cp = (cp << 6) | (bk & 0x3F);
+        }
+        if (!valid) {
+            ++i;
+            continue;
+        }
+        if (is_cjk_ideograph(cp)) {
+            ++out_cjk;
+        }
+        i += len;
+    }
+}
+
+Result<HttpResponse> send_chat_request(
+    const AiPolishConfig& cfg,
+    const std::string& clean_url,
+    const std::string& clean_model,
+    const std::string& user_message,
+    int effective_max_tokens) {
+    nlohmann::json payload = {
+        {"model", clean_model},
+        {"messages", nlohmann::json::array({
+            {{"role", "user"}, {"content", user_message}}
+        })},
+        {"stream", false},
+        {"max_tokens", effective_max_tokens},
+        {"temperature", cfg.temperature},
+        {"top_p", cfg.top_p},
+    };
+    if (cfg.presence_penalty != 0.0) {
+        payload["presence_penalty"] = cfg.presence_penalty;
+    }
+    if (cfg.frequency_penalty != 0.0) {
+        payload["frequency_penalty"] = cfg.frequency_penalty;
+    }
+    const std::string effort = to_lower_ascii(trim_ws(cfg.reasoning_effort));
+    if (effort == "none" || effort == "minimal" || effort == "low" || effort == "medium" || effort == "high") {
+        payload["reasoning_effort"] = effort;
+    }
+
+    const std::string api_key = trim_ws(cfg.api_key);
+    auto resp_res = post_json_winhttp(clean_url, api_key, payload.dump(), cfg.timeout_sec);
+    if (!resp_res.ok()) {
+        return resp_res.status();
+    }
+
+    HttpResponse resp = std::move(resp_res).value();
+    if (resp.status_code == 400) {
+        const std::string err_low = to_lower_ascii(resp.body);
+        bool mutated = false;
+        if (err_low.find("max_completion_tokens") != std::string::npos && payload.contains("max_tokens")) {
+            payload["max_completion_tokens"] = payload["max_tokens"];
+            payload.erase("max_tokens");
+            mutated = true;
+        }
+        if (err_low.find("reasoning_effort") != std::string::npos && payload.contains("reasoning_effort")) {
+            payload.erase("reasoning_effort");
+            mutated = true;
+        }
+        if (err_low.find("temperature") != std::string::npos && payload.contains("temperature")) {
+            payload.erase("temperature");
+            mutated = true;
+        }
+        if (err_low.find("top_p") != std::string::npos && payload.contains("top_p")) {
+            payload.erase("top_p");
+            mutated = true;
+        }
+        if (err_low.find("presence_penalty") != std::string::npos && payload.contains("presence_penalty")) {
+            payload.erase("presence_penalty");
+            mutated = true;
+        }
+        if (err_low.find("frequency_penalty") != std::string::npos && payload.contains("frequency_penalty")) {
+            payload.erase("frequency_penalty");
+            mutated = true;
+        }
+        if (mutated) {
+            auto retry_res = post_json_winhttp(clean_url, api_key, payload.dump(), cfg.timeout_sec);
+            if (!retry_res.ok()) {
+                return retry_res.status();
+            }
+            resp = std::move(retry_res).value();
+        }
+    }
+    return resp;
+}
+
 } // namespace
 
 const std::string& default_ai_polish_prompt() {
@@ -355,7 +568,7 @@ Honor an explicit request for a caption or Layout. Otherwise use a caption for o
 
 Preserve the user's subjects, counts, relationships, medium, style, exclusions and intended visible wording. Resolve ordinary creative gaps yourself without asking follow-up questions. Do not invent factual event logistics or specifications as if the user supplied them.
 
-Default to English for descriptive prose, following a requested output language when given. Preserve visible text verbatim in its original language, including punctuation, capitalization and requested line breaks. A quoted sentence in an instruction is not necessarily text to render: distinguish visible wording from reference material and constraints.
+IMPORTANT LANGUAGE RULE: Always write ALL descriptive prose (captions, scene/subject/appearance/lighting/style/typography descriptions, summary.caption, items[].caption, tags) strictly in English, even when the user's input is written in Chinese or another non-English language. MOSS-Image tends to render long Chinese descriptive prompts as literal printed text inside the image. Translate and expand non-English scene descriptions into natural English prose. Preserve Chinese or other non-English text ONLY when it is explicit visible wording meant to appear drawn inside the image (wrapped in double quotes "..." in a plain-text caption, or placed strictly inside the "text" field of a "label":"text" item in a Layout JSON), verbatim including punctuation, capitalization and requested line breaks. A quoted sentence in an instruction is not necessarily text to render: distinguish visible wording from reference material and constraints.
 
 ## Develop the image
 
@@ -405,6 +618,7 @@ Read every visible string against the requested wording. Check that line breaks,
 ## Output Rules
 
 - Output ONLY the final MOSS-Image positive prompt directly, with no preamble, explanations, dimension notes, thinking text, or Markdown code fences.
+- Always keep all descriptive prose in English; never output a long all-Chinese descriptive prompt (only intended visible wording inside quotes or Layout "text" fields may be Chinese).
 - For captions, output plain text directly.
 - For Layout, output strictly one physical line of compact valid UTF-8 JSON with flat `items`, integer `abs_centralized` / `yxyx` boxes, escaped `\n` inside strings, and no `width`/`height` metadata.
 
@@ -575,20 +789,29 @@ std::string compose_polish_user_message(
     const std::string ft = to_lower_ascii(trim_ws(field_type));
     std::string field_hint;
     if (ft == "negative") {
-        field_hint = "[Target field: Negative Prompt — output concise, effective comma-separated negative exclusion tags such as worst quality, bad anatomy; do not write a positive scene description or Layout JSON.]";
+        field_hint = "[Target field: Negative Prompt — output concise, effective comma-separated negative exclusion tags in English such as worst quality, bad anatomy; do not write a positive scene description or Layout JSON.]";
     } else if (ft == "quality") {
-        field_hint = "[Target field: Quality Prompt — output concise quality/style descriptors; do not output Layout JSON.]";
+        field_hint = "[Target field: Quality Prompt — output concise quality/style descriptors in English; do not output Layout JSON.]";
     } else if (ft == "design_summary") {
-        field_hint = "[Target field: MOSS-Image Layout summary.caption — output plain-text global scene, composition, lighting, and style prose only; do not output JSON or coordinates.]";
+        field_hint = "[Target field: MOSS-Image Layout summary.caption — output plain-text English global scene, composition, lighting, and style prose only; do not write descriptive prose in Chinese or output JSON/coordinates.]";
     } else if (ft == "region_caption") {
-        field_hint = "[Target field: MOSS-Image Layout item.caption — output plain-text visual appearance, material, pose, or typography/surface treatment for this single region; do not output JSON or coordinates.]";
+        field_hint = "[Target field: MOSS-Image Layout item.caption — output plain-text English visual appearance, material, pose, or typography/surface treatment for this single region; do not write descriptive prose in Chinese or output JSON/coordinates.]";
+    } else {
+        field_hint = "[Target field: Positive Prompt — write ALL descriptive prose strictly in English (even if the user input is in Chinese), because MOSS-Image renders long Chinese descriptions as literal text in the image; keep Chinese ONLY inside double-quoted visible wording or Layout items[].text fields.]";
     }
 
     const std::string clean_input = trim_ws(user_input);
-    if (field_hint.empty()) {
-        return instruction + "\n\n" + clean_input;
-    }
     return instruction + "\n" + field_hint + "\n\n" + clean_input;
+}
+
+bool needs_english_prose_rewrite(const std::string& prompt, const std::string& field_type) {
+    const std::string ft = to_lower_ascii(trim_ws(field_type));
+    const std::string prose = extract_descriptive_prose(prompt);
+    int cjk_count = 0;
+    int latin_count = 0;
+    count_cjk_and_latin(prose, cjk_count, latin_count);
+    const int min_cjk = (ft == "negative" || ft == "quality") ? 8 : 16;
+    return cjk_count >= min_cjk && (cjk_count * 2 >= latin_count);
 }
 
 Result<AiPolishResult> polish_prompt_with_openai(
@@ -623,71 +846,13 @@ Result<AiPolishResult> polish_prompt_with_openai(
         effective_max_tokens = std::min(effective_max_tokens, std::max(64, cfg.max_context_tokens - est_in));
     }
 
-    nlohmann::json payload = {
-        {"model", clean_model},
-        {"messages", nlohmann::json::array({
-            {{"role", "user"}, {"content", user_message}}
-        })},
-        {"stream", false},
-        {"max_tokens", effective_max_tokens},
-        {"temperature", cfg.temperature},
-        {"top_p", cfg.top_p},
-    };
-    if (cfg.presence_penalty != 0.0) {
-        payload["presence_penalty"] = cfg.presence_penalty;
-    }
-    if (cfg.frequency_penalty != 0.0) {
-        payload["frequency_penalty"] = cfg.frequency_penalty;
-    }
-    const std::string effort = to_lower_ascii(trim_ws(cfg.reasoning_effort));
-    if (effort == "none" || effort == "minimal" || effort == "low" || effort == "medium" || effort == "high") {
-        payload["reasoning_effort"] = effort;
-    }
-
     const auto t0 = std::chrono::steady_clock::now();
-    auto resp_res = post_json_winhttp(clean_url, trim_ws(cfg.api_key), payload.dump(), cfg.timeout_sec);
+    auto resp_res = send_chat_request(cfg, clean_url, clean_model, user_message, effective_max_tokens);
     if (!resp_res.ok()) {
         return resp_res.status();
     }
 
     HttpResponse resp = std::move(resp_res).value();
-    if (resp.status_code == 400) {
-        const std::string err_low = to_lower_ascii(resp.body);
-        bool mutated = false;
-        if (err_low.find("max_completion_tokens") != std::string::npos && payload.contains("max_tokens")) {
-            payload["max_completion_tokens"] = payload["max_tokens"];
-            payload.erase("max_tokens");
-            mutated = true;
-        }
-        if (err_low.find("reasoning_effort") != std::string::npos && payload.contains("reasoning_effort")) {
-            payload.erase("reasoning_effort");
-            mutated = true;
-        }
-        if (err_low.find("temperature") != std::string::npos && payload.contains("temperature")) {
-            payload.erase("temperature");
-            mutated = true;
-        }
-        if (err_low.find("top_p") != std::string::npos && payload.contains("top_p")) {
-            payload.erase("top_p");
-            mutated = true;
-        }
-        if (err_low.find("presence_penalty") != std::string::npos && payload.contains("presence_penalty")) {
-            payload.erase("presence_penalty");
-            mutated = true;
-        }
-        if (err_low.find("frequency_penalty") != std::string::npos && payload.contains("frequency_penalty")) {
-            payload.erase("frequency_penalty");
-            mutated = true;
-        }
-        if (mutated) {
-            auto retry_res = post_json_winhttp(clean_url, trim_ws(cfg.api_key), payload.dump(), cfg.timeout_sec);
-            if (!retry_res.ok()) {
-                return retry_res.status();
-            }
-            resp = std::move(retry_res).value();
-        }
-    }
-
     if (resp.status_code < 200 || resp.status_code >= 300) {
         return Status::Error(ErrorCode::InternalError, extract_upstream_error(resp.body, resp.status_code));
     }
@@ -704,10 +869,47 @@ Result<AiPolishResult> polish_prompt_with_openai(
         return filtered.status();
     }
 
+    std::string polished = std::move(filtered).value();
+    std::string final_model = resp_json.value("model", clean_model);
+
+    if (needs_english_prose_rewrite(polished, field_type)) {
+        const std::string rewrite_msg =
+            "Rewrite the following MOSS-Image prompt so that ALL descriptive prose (scene, subject, appearance, lighting, style, summary.caption, items[].caption, tags) is written strictly in English.\n"
+            "Do NOT output long Chinese descriptive prose, because MOSS-Image renders long Chinese descriptions as literal printed text inside the image.\n"
+            "Keep Chinese text ONLY when it is explicit visible wording meant to appear drawn in the image, preserved verbatim inside double quotes \"...\" (for plain-text captions) or inside items[].text (for Layout JSON).\n"
+            "Output ONLY the final rewritten prompt with no preamble, explanations, or Markdown code fences.\n\n" +
+            polished;
+
+        int rewrite_max_tokens = std::max(1, cfg.max_tokens);
+        bool within_ctx = true;
+        if (cfg.max_context_tokens > 0) {
+            const int est_in = estimate_tokens(rewrite_msg);
+            if (est_in >= cfg.max_context_tokens - 64) {
+                within_ctx = false;
+            } else {
+                rewrite_max_tokens = std::min(rewrite_max_tokens, std::max(64, cfg.max_context_tokens - est_in));
+            }
+        }
+        if (within_ctx) {
+            auto retry_res = send_chat_request(cfg, clean_url, clean_model, rewrite_msg, rewrite_max_tokens);
+            if (retry_res.ok() && retry_res.value().status_code >= 200 && retry_res.value().status_code < 300) {
+                try {
+                    const auto retry_json = nlohmann::json::parse(retry_res.value().body);
+                    auto retry_filtered = extract_and_filter_chat_response(retry_json);
+                    if (retry_filtered.ok() && !retry_filtered.value().empty()) {
+                        polished = std::move(retry_filtered).value();
+                        final_model = retry_json.value("model", final_model);
+                    }
+                } catch (...) {
+                }
+            }
+        }
+    }
+
     const auto t1 = std::chrono::steady_clock::now();
     AiPolishResult out;
-    out.polished_prompt = std::move(filtered).value();
-    out.model = resp_json.value("model", clean_model);
+    out.polished_prompt = std::move(polished);
+    out.model = std::move(final_model);
     out.elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(t1 - t0).count();
     return out;
 }

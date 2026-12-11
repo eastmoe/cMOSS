@@ -40,6 +40,7 @@ namespace cMOSS.Installer.Setup.Pages
             titleRow.Children.Add(FluentTheme.CreateHelpButton(
                 "润色提示词说明",
                 "• 默认模板整合了 MOSS-Image 官方 Prompt Enhancer Skill 规范（包含自然语言 Caption 与紧凑单行 JSON Layout 规则）。\n" +
+                "• 画面描述默认统一输出英文，避免长篇中文描述被模型直接当成文字画在画面中；需显示的中文文字仍会保留在双引号或 Layout text 字段内。\n" +
                 "• 发送请求时，本提示词将作为单条 user 消息置于用户输入内容之前（非系统提示词）。\n" +
                 "• 所有模型回复均会自动执行严格的思维链（CoT）过滤。\n" +
                 "• 内容将保存至 config.ini 的 [ai_polish] polish_prompt 配置项。"));

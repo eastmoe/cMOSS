@@ -1,6 +1,9 @@
 #include "cmoss/format/png_io.hpp"
 #include "cmoss/memory/prompt_cache.hpp"
 
+#include <windows.h>
+#include <wincodec.h>
+
 #include <algorithm>
 #include <array>
 #include <cstring>
@@ -336,6 +339,293 @@ std::string base64_encode(const uint8_t* data, size_t len) {
         out.push_back(has_b2 ? kAlphabet[triple & 0x3F] : '=');
     }
     return out;
+}
+
+Result<std::vector<uint8_t>> base64_decode(std::string_view b64) {
+    static constexpr int8_t kDec[256] = {
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,62,-1,-1,-1,63,
+        52,53,54,55,56,57,58,59,60,61,-1,-1,-1,-1,-1,-1,
+        -1, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9,10,11,12,13,14,
+        15,16,17,18,19,20,21,22,23,24,25,-1,-1,-1,-1,-1,
+        -1,26,27,28,29,30,31,32,33,34,35,36,37,38,39,40,
+        41,42,43,44,45,46,47,48,49,50,51,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1
+    };
+
+    std::vector<uint8_t> out;
+    out.reserve((b64.size() * 3) / 4);
+    uint32_t buf = 0;
+    int bits = 0;
+    int pad_count = 0;
+
+    for (unsigned char c : b64) {
+        if (c == ' ' || c == '\t' || c == '\r' || c == '\n') continue;
+        if (c == '=') {
+            ++pad_count;
+            continue;
+        }
+        if (pad_count > 0) {
+            return Status::Error(ErrorCode::ParseError, "Invalid Base64 padding");
+        }
+        const int8_t val = kDec[c];
+        if (val < 0) {
+            return Status::Error(ErrorCode::ParseError, "Invalid Base64 character");
+        }
+        buf = (buf << 6) | static_cast<uint32_t>(val);
+        bits += 6;
+        if (bits >= 8) {
+            bits -= 8;
+            out.push_back(static_cast<uint8_t>((buf >> bits) & 0xFF));
+        }
+    }
+
+    if (pad_count > 2) {
+        return Status::Error(ErrorCode::ParseError, "Too many Base64 padding characters");
+    }
+    return out;
+}
+
+namespace {
+
+struct ComScope {
+    bool should_uninit = false;
+    HRESULT hr = E_FAIL;
+
+    ComScope() {
+        hr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+        if (hr == S_OK || hr == S_FALSE) {
+            should_uninit = true;
+        } else if (hr == RPC_E_CHANGED_MODE) {
+            hr = S_OK;
+            should_uninit = false;
+        }
+    }
+    ~ComScope() {
+        if (should_uninit) {
+            CoUninitialize();
+        }
+    }
+    bool ok() const { return SUCCEEDED(hr); }
+};
+
+template <typename T>
+struct ComPtr {
+    T* ptr = nullptr;
+    ComPtr() = default;
+    ~ComPtr() { reset(); }
+    ComPtr(const ComPtr&) = delete;
+    ComPtr& operator=(const ComPtr&) = delete;
+    void reset(T* p = nullptr) {
+        if (ptr) ptr->Release();
+        ptr = p;
+    }
+    T** put() {
+        reset();
+        return &ptr;
+    }
+    T* operator->() const { return ptr; }
+    explicit operator bool() const { return ptr != nullptr; }
+};
+
+} // namespace
+
+int align_resolution_16(int v) {
+    const int rounded = ((v + 8) / 16) * 16;
+    return std::clamp(rounded, 64, 4096);
+}
+
+Status decode_image_rgb8(
+    const uint8_t* bytes,
+    size_t len,
+    int& out_w,
+    int& out_h,
+    std::vector<uint8_t>& out_rgb8) {
+    out_w = 0;
+    out_h = 0;
+    out_rgb8.clear();
+    if (!bytes || len == 0) {
+        return Status::Error(ErrorCode::InvalidArgument, "Empty image buffer");
+    }
+
+    ComScope com;
+    if (!com.ok()) {
+        return Status::Error(ErrorCode::InternalError, "COM initialization failed for image decode");
+    }
+
+    ComPtr<IWICImagingFactory> factory;
+    HRESULT hr = CoCreateInstance(
+        CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(factory.put()));
+    if (FAILED(hr) || !factory) {
+        return Status::Error(ErrorCode::InternalError, "Failed to create WICImagingFactory");
+    }
+
+    HGLOBAL hmem = GlobalAlloc(GMEM_MOVEABLE, len);
+    if (!hmem) {
+        return Status::Error(ErrorCode::OutOfMemory, "GlobalAlloc failed for image decode");
+    }
+    void* mem_ptr = GlobalLock(hmem);
+    if (!mem_ptr) {
+        GlobalFree(hmem);
+        return Status::Error(ErrorCode::OutOfMemory, "GlobalLock failed for image decode");
+    }
+    std::memcpy(mem_ptr, bytes, len);
+    GlobalUnlock(hmem);
+
+    ComPtr<IStream> stream;
+    hr = CreateStreamOnHGlobal(hmem, TRUE, stream.put());
+    if (FAILED(hr) || !stream) {
+        GlobalFree(hmem);
+        return Status::Error(ErrorCode::InternalError, "CreateStreamOnHGlobal failed");
+    }
+
+    ComPtr<IWICBitmapDecoder> decoder;
+    hr = factory->CreateDecoderFromStream(
+        stream.ptr, nullptr, WICDecodeMetadataCacheOnDemand, decoder.put());
+    if (FAILED(hr) || !decoder) {
+        return Status::Error(ErrorCode::ParseError, "Unsupported or corrupt image format");
+    }
+
+    ComPtr<IWICBitmapFrameDecode> frame;
+    hr = decoder->GetFrame(0, frame.put());
+    if (FAILED(hr) || !frame) {
+        return Status::Error(ErrorCode::ParseError, "Failed to read image frame");
+    }
+
+    UINT w = 0, h = 0;
+    hr = frame->GetSize(&w, &h);
+    if (FAILED(hr) || w == 0 || h == 0) {
+        return Status::Error(ErrorCode::ParseError, "Invalid image dimensions");
+    }
+    if (w > 16384 || h > 16384 || static_cast<uint64_t>(w) * static_cast<uint64_t>(h) > (64ULL << 20)) {
+        return Status::Error(ErrorCode::InvalidArgument, "Image dimensions exceed safety limit");
+    }
+
+    ComPtr<IWICFormatConverter> converter;
+    hr = factory->CreateFormatConverter(converter.put());
+    if (FAILED(hr) || !converter) {
+        return Status::Error(ErrorCode::InternalError, "Failed to create WIC format converter");
+    }
+    hr = converter->Initialize(
+        frame.ptr,
+        GUID_WICPixelFormat24bppRGB,
+        WICBitmapDitherTypeNone,
+        nullptr,
+        0.0,
+        WICBitmapPaletteTypeCustom);
+    if (FAILED(hr)) {
+        return Status::Error(ErrorCode::ParseError, "Failed to convert image to 24bpp RGB");
+    }
+
+    const UINT stride = w * 3;
+    const size_t total_bytes = static_cast<size_t>(stride) * static_cast<size_t>(h);
+    out_rgb8.resize(total_bytes);
+    hr = converter->CopyPixels(nullptr, stride, static_cast<UINT>(total_bytes), out_rgb8.data());
+    if (FAILED(hr)) {
+        out_rgb8.clear();
+        return Status::Error(ErrorCode::IoError, "Failed to copy decoded image pixels");
+    }
+
+    out_w = static_cast<int>(w);
+    out_h = static_cast<int>(h);
+    return Status::Ok();
+}
+
+Status decode_image_file_rgb8(
+    const std::string& utf8_path,
+    int& out_w,
+    int& out_h,
+    std::vector<uint8_t>& out_rgb8) {
+    std::ifstream ifs(utf8_to_path(utf8_path), std::ios::binary | std::ios::ate);
+    if (!ifs) {
+        return Status::Error(ErrorCode::IoError, "Cannot open image file: " + utf8_path);
+    }
+    const std::streamoff sz = ifs.tellg();
+    if (sz <= 0) {
+        return Status::Error(ErrorCode::ParseError, "Empty image file: " + utf8_path);
+    }
+    ifs.seekg(0, std::ios::beg);
+    std::vector<uint8_t> bytes(static_cast<size_t>(sz));
+    if (!ifs.read(reinterpret_cast<char*>(bytes.data()), sz)) {
+        return Status::Error(ErrorCode::IoError, "Failed reading image file: " + utf8_path);
+    }
+    return decode_image_rgb8(bytes.data(), bytes.size(), out_w, out_h, out_rgb8);
+}
+
+Status resize_rgb8_bicubic(
+    const uint8_t* src,
+    int src_w,
+    int src_h,
+    int dst_w,
+    int dst_h,
+    std::vector<uint8_t>& out_rgb8) {
+    if (!src || src_w <= 0 || src_h <= 0 || dst_w <= 0 || dst_h <= 0) {
+        return Status::Error(ErrorCode::InvalidArgument, "Invalid image resize dimensions");
+    }
+    if (src_w == dst_w && src_h == dst_h) {
+        out_rgb8.assign(src, src + static_cast<size_t>(src_w) * src_h * 3);
+        return Status::Ok();
+    }
+
+    ComScope com;
+    if (!com.ok()) {
+        return Status::Error(ErrorCode::InternalError, "COM initialization failed for image resize");
+    }
+
+    ComPtr<IWICImagingFactory> factory;
+    HRESULT hr = CoCreateInstance(
+        CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(factory.put()));
+    if (FAILED(hr) || !factory) {
+        return Status::Error(ErrorCode::InternalError, "Failed to create WICImagingFactory");
+    }
+
+    const UINT src_stride = static_cast<UINT>(src_w * 3);
+    const UINT src_size = src_stride * static_cast<UINT>(src_h);
+    ComPtr<IWICBitmap> src_bmp;
+    hr = factory->CreateBitmapFromMemory(
+        static_cast<UINT>(src_w),
+        static_cast<UINT>(src_h),
+        GUID_WICPixelFormat24bppRGB,
+        src_stride,
+        src_size,
+        const_cast<BYTE*>(src),
+        src_bmp.put());
+    if (FAILED(hr) || !src_bmp) {
+        return Status::Error(ErrorCode::InternalError, "CreateBitmapFromMemory failed");
+    }
+
+    ComPtr<IWICBitmapScaler> scaler;
+    hr = factory->CreateBitmapScaler(scaler.put());
+    if (FAILED(hr) || !scaler) {
+        return Status::Error(ErrorCode::InternalError, "CreateBitmapScaler failed");
+    }
+
+    const bool downscaling = (dst_w < src_w || dst_h < src_h);
+    const WICBitmapInterpolationMode mode = downscaling
+        ? WICBitmapInterpolationModeFant
+        : WICBitmapInterpolationModeCubic;
+    hr = scaler->Initialize(src_bmp.ptr, static_cast<UINT>(dst_w), static_cast<UINT>(dst_h), mode);
+    if (FAILED(hr)) {
+        return Status::Error(ErrorCode::InternalError, "WICBitmapScaler Initialize failed");
+    }
+
+    const UINT dst_stride = static_cast<UINT>(dst_w * 3);
+    const size_t dst_size = static_cast<size_t>(dst_stride) * static_cast<size_t>(dst_h);
+    out_rgb8.resize(dst_size);
+    hr = scaler->CopyPixels(nullptr, dst_stride, static_cast<UINT>(dst_size), out_rgb8.data());
+    if (FAILED(hr)) {
+        out_rgb8.clear();
+        return Status::Error(ErrorCode::InternalError, "WICBitmapScaler CopyPixels failed");
+    }
+    return Status::Ok();
 }
 
 } // namespace cmoss

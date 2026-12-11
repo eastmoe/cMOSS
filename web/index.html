@@ -65,6 +65,12 @@
 
             <!-- Clear Glass Overlay Toolbar (HIG .clear over media + localized scrim) -->
             <div class="canvas-media-overlay is-hidden" id="canvas-media-overlay">
+              <button type="button" id="btn-edit-current" class="lg-clear lg-icon-pill" aria-label="发送到编辑页" title="将此图发送到编辑页">
+                <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                  <path d="M12 20h9"/><path d="M16.5 3.5a2.121 2.121 0 0 1 3 3L7 19l-4 1 1-4L16.5 3.5z"/>
+                </svg>
+                <span>编辑</span>
+              </button>
               <button type="button" id="btn-zoom-toggle" class="lg-clear lg-icon-pill" aria-label="切换缩放">
                 <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
                   <circle cx="11" cy="11" r="7"/><line x1="21" y1="21" x2="16.65" y2="16.65"/>
@@ -107,6 +113,280 @@
           </svg>
         </div>
       </div>
+    </section>
+
+    <!-- View 1.2: Conversational Image Editing Workspace -->
+    <section id="view-edit" class="view-pane workspace-edit" aria-label="图像编辑">
+      <div id="edit-stage" class="edit-stage">
+        <div id="edit-thread" class="edit-thread">
+          <div id="edit-empty-state" class="edit-empty-state">
+            <div class="empty-emblem" aria-hidden="true">
+              <svg width="36" height="36" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M12 20h9"/><path d="M16.5 3.5a2.121 2.121 0 0 1 3 3L7 19l-4 1 1-4L16.5 3.5z"/>
+              </svg>
+            </div>
+            <h1 class="empty-title">对话式图像编辑</h1>
+            <p class="edit-empty-desc">拖入、粘贴 (Ctrl+V) 或上传 1–4 张参考图，输入英文编辑指令即可开始多轮编辑。</p>
+            <div id="edit-missing-lora-card" class="edit-missing-lora-card is-hidden" role="status">
+              <div class="edit-missing-lora-title">未检测到专用编辑 LoRA</div>
+              <p class="edit-missing-lora-desc">将 <code>moss_image_edit_lora_rank_64_bf16.safetensors</code> 放入配置中的 <code>edit_lora_dir</code>（默认 <code>models/edit_loras</code>）后刷新模型，或点击下方「编辑 LoRA」胶囊从常规 LoRA 目录手动选用。</p>
+            </div>
+            <div class="edit-empty-actions">
+              <button type="button" id="btn-edit-empty-upload" class="lg-tinted lg-capsule design-primary-pill">上传参考图</button>
+            </div>
+            <div class="starter-chips" id="edit-starter-chips">
+              <button type="button" class="starter-chip" data-prompt="Change the jacket color to deep navy blue while keeping the face, pose, and background unchanged">更换服饰颜色</button>
+              <button type="button" class="starter-chip" data-prompt="Replace the background with a sunlit Kyoto bamboo grove with soft bokeh, keeping the subject lighting natural">替换自然背景</button>
+              <button type="button" class="starter-chip" data-prompt="Restyle the scene into a warm 35mm Kodak Portra film photograph with soft golden hour rim light">胶片光影重绘</button>
+            </div>
+          </div>
+          <div id="edit-turns" class="edit-turns"></div>
+        </div>
+
+        <!-- Bottom Floating Liquid Glass Composer -->
+        <div id="edit-composer-wrap" class="edit-composer-wrap">
+          <!-- Upward Edit LoRA Popover -->
+          <div id="edit-lora-popover" class="lg-regular lg-sheet edit-lora-popover is-hidden" role="dialog" aria-label="选择编辑 LoRA 与强度">
+            <div class="edit-lora-pop-head">
+              <span class="section-title">编辑 / 参考 LoRA</span>
+              <button type="button" id="btn-edit-lora-pop-close" class="icon-btn" aria-label="关闭">
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+                  <line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/>
+                </svg>
+              </button>
+            </div>
+            <div id="edit-lora-list" class="edit-lora-list"></div>
+            <div class="edit-lora-pop-controls">
+              <div class="slider-field">
+                <div class="slider-top">
+                  <label class="field-label" for="rng-edit-lora-strength">LoRA 强度</label>
+                  <input type="number" id="num-edit-lora-strength" class="well-number tabular-nums" min="-2" max="2" step="0.05" value="1.00">
+                </div>
+                <input type="range" id="rng-edit-lora-strength" class="ios-slider" min="-2" max="2" step="0.05" value="1.0">
+              </div>
+              <div class="field-group" style="margin-top:8px;">
+                <label class="field-label" for="sel-edit-format">编辑契约 (edit_format)</label>
+                <select id="sel-edit-format" class="well-select">
+                  <option value="auto">自动识别 (推荐)</option>
+                  <option value="moss_image_edit">官方 Moss-Edit (t=0 Prefix KV)</option>
+                  <option value="ai_toolkit">ai-toolkit (t=0 KV Cache)</option>
+                  <option value="ai_toolkit_no_kv">ai-toolkit (无 KV Cache 联合序列)</option>
+                </select>
+              </div>
+            </div>
+          </div>
+
+          <div id="edit-composer" class="lg-regular edit-composer">
+            <div class="edit-composer-topbar">
+              <div id="edit-purpose-group" class="edit-purpose-group" role="tablist" aria-label="编辑目的">
+                <button type="button" class="edit-purpose-btn is-active" data-purpose="edit">指令编辑</button>
+                <button type="button" class="edit-purpose-btn" data-purpose="reference">参考生成</button>
+                <button type="button" class="edit-purpose-btn" data-purpose="custom">自定义</button>
+              </div>
+              <button type="button" id="btn-edit-lora-pill" class="edit-lora-pill" title="切换编辑 LoRA 与强度">
+                <span class="edit-lora-dot"></span>
+                <span id="edit-lora-pill-label">未选择编辑 LoRA</span>
+                <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+                  <polyline points="18 15 12 9 6 15"/>
+                </svg>
+              </button>
+              <div class="edit-composer-topbar-right">
+                <span id="edit-ref-count-badge" class="meta-pill tabular-nums">0/4 参考图</span>
+                <button type="button" id="btn-edit-params-toggle" class="solid-compact-btn" aria-expanded="false">参数</button>
+              </div>
+            </div>
+
+            <div id="edit-ref-strip" class="edit-ref-strip">
+              <button type="button" id="btn-edit-add-ref" class="edit-ref-add-btn" title="添加参考图 (支持多选、拖拽或 Ctrl+V)">
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+                  <line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/>
+                </svg>
+                <span>参考图</span>
+              </button>
+              <input type="file" id="edit-ref-input" accept="image/png,image/jpeg,image/webp,image/bmp" multiple hidden>
+            </div>
+
+            <div class="edit-composer-input-row">
+              <textarea id="edit-prompt" class="edit-prompt-textarea" rows="2" placeholder="用英文描述修改指令（例如：Change the sky to sunset orange, keep the building unchanged）· Ctrl+Enter 发送"></textarea>
+              <div class="edit-composer-actions">
+                <button type="button" id="btn-edit-polish" class="icon-btn is-hidden" title="AI 润色编辑指令" aria-label="AI 润色">
+                  <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                    <path d="M12 3l1.9 5.1L19 10l-5.1 1.9L12 17l-1.9-5.1L5 10l5.1-1.9L12 3z"/>
+                    <path d="M19 3l.7 1.8L21.5 5.5l-1.8.7L19 8l-.7-1.8L16.5 5.5l1.8-.7L19 3z"/>
+                  </svg>
+                </button>
+                <button type="button" id="btn-edit-send" class="lg-tinted lg-capsule edit-send-btn" title="开始编辑 (Ctrl+Enter)">
+                  <span id="edit-send-label">发送</span>
+                </button>
+              </div>
+            </div>
+
+            <div id="edit-cjk-warning" class="prompt-cjk-warning is-hidden" role="status">
+              <span class="prompt-cjk-warning-text">检测到较长中文描述：建议改用英文编辑指令（需保留/绘制的中文文字请用双引号包裹）。</span>
+              <button type="button" id="btn-edit-cjk-polish" class="prompt-cjk-polish-btn is-hidden">一键 AI 润色为英文</button>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- Collapsible Right Edit Parameters Drawer (Collapsed by default) -->
+      <aside id="edit-inspector-sheet" class="lg-regular lg-sheet edit-inspector-sheet" aria-label="编辑参数面板">
+        <div class="inspector-scroll">
+          <section class="inspector-section">
+            <div class="section-head">
+              <h2 class="section-title">输出画幅</h2>
+              <span class="meta-pill tabular-nums" id="edit-aligned-res-badge">跟随参考图</span>
+            </div>
+            <label class="inline-switch-label" style="justify-content:space-between;width:100%;margin-bottom:8px;">
+              <span>跟随首张参考图比例 (~1MP)</span>
+              <input type="checkbox" id="chk-edit-follow-ref" class="ios-switch" checked>
+            </label>
+            <div id="edit-res-manual-wrap" class="is-hidden">
+              <div class="field-group">
+                <span class="field-label">比例</span>
+                <div class="ratio-presets" id="edit-ratio-presets">
+                  <button type="button" class="ratio-chip is-active" data-ratio="1:1">1:1</button>
+                  <button type="button" class="ratio-chip" data-ratio="4:3">4:3</button>
+                  <button type="button" class="ratio-chip" data-ratio="3:4">3:4</button>
+                  <button type="button" class="ratio-chip" data-ratio="3:2">3:2</button>
+                  <button type="button" class="ratio-chip" data-ratio="2:3">2:3</button>
+                  <button type="button" class="ratio-chip" data-ratio="16:9">16:9</button>
+                  <button type="button" class="ratio-chip" data-ratio="9:16">9:16</button>
+                </div>
+              </div>
+              <div class="slider-field">
+                <div class="slider-top">
+                  <label class="field-label" for="rng-edit-mp">像素总量 (MP)</label>
+                  <input type="number" id="num-edit-mp" class="well-number tabular-nums" min="0.25" max="16" step="0.05" value="1.00">
+                </div>
+                <input type="range" id="rng-edit-mp" class="ios-slider" min="0.5" max="4.0" step="0.02" value="1.0">
+              </div>
+              <div class="design-wh-row" style="margin-top:8px;">
+                <div class="field-group">
+                  <label class="field-label" for="num-edit-width">宽 W</label>
+                  <input type="number" id="num-edit-width" class="well-number tabular-nums" min="512" max="4096" step="32" value="1024">
+                </div>
+                <div class="field-group">
+                  <label class="field-label" for="num-edit-height">高 H</label>
+                  <input type="number" id="num-edit-height" class="well-number tabular-nums" min="512" max="4096" step="32" value="1024">
+                </div>
+              </div>
+            </div>
+          </section>
+
+          <section class="inspector-section">
+            <div class="section-head">
+              <h2 class="section-title">采样与引导</h2>
+              <label class="inline-switch-label">
+                <span>Dual CFG</span>
+                <input type="checkbox" id="chk-edit-dual-cfg" class="ios-switch">
+              </label>
+            </div>
+            <div class="slider-field">
+              <div class="slider-top">
+                <label class="field-label" for="rng-edit-steps">采样步数 (Steps)</label>
+                <input type="number" id="num-edit-steps" class="well-number tabular-nums" min="1" max="100" step="1" value="50">
+              </div>
+              <input type="range" id="rng-edit-steps" class="ios-slider" min="1" max="100" step="1" value="50">
+            </div>
+            <div class="slider-field">
+              <div class="slider-top">
+                <label class="field-label" for="rng-edit-cfg">CFG Scale</label>
+                <input type="number" id="num-edit-cfg" class="well-number tabular-nums" min="0" max="20" step="0.1" value="3.0">
+              </div>
+              <input type="range" id="rng-edit-cfg" class="ios-slider" min="0" max="20" step="0.1" value="3.0">
+            </div>
+            <div id="edit-dual-cfg-wrap" class="is-hidden">
+              <div class="field-group">
+                <label class="field-label" for="txt-edit-quality">质量引导词 (Quality)</label>
+                <textarea id="txt-edit-quality" class="well-textarea" rows="2" placeholder="质量提示词"></textarea>
+              </div>
+              <div class="slider-field">
+                <div class="slider-top">
+                  <label class="field-label" for="rng-edit-cfg-qual">Quality CFG</label>
+                  <input type="number" id="num-edit-cfg-qual" class="well-number tabular-nums" min="0" max="20" step="0.1" value="1.5">
+                </div>
+                <input type="range" id="rng-edit-cfg-qual" class="ios-slider" min="0" max="20" step="0.1" value="1.5">
+              </div>
+              <div class="field-group">
+                <label class="field-label" for="sel-edit-dual-style">Dual CFG 模式</label>
+                <select id="sel-edit-dual-style" class="well-select">
+                  <option value="regular">Regular</option>
+                  <option value="nested">Nested</option>
+                </select>
+              </div>
+            </div>
+            <div class="field-group">
+              <label class="field-label" for="txt-edit-negative">负向提示词 (Negative)</label>
+              <textarea id="txt-edit-negative" class="well-textarea" rows="2" placeholder="负向提示词"></textarea>
+            </div>
+            <div class="field-group">
+              <div class="slider-top">
+                <span class="field-label" id="edit-skip-layer-label">层跳过 (Layer Skip)</span>
+                <button type="button" id="btn-edit-skip-clear" class="text-action-btn">清除</button>
+              </div>
+              <div class="skip-chips-row" id="edit-skip-layer-chips" role="group" aria-labelledby="edit-skip-layer-label">
+                <button type="button" class="skip-chip is-active" data-layer="22" aria-pressed="true">22</button>
+                <button type="button" class="skip-chip" data-layer="24" aria-pressed="false">24</button>
+                <button type="button" class="skip-chip" data-layer="26" aria-pressed="false">26</button>
+              </div>
+            </div>
+            <div class="design-wh-row">
+              <div class="field-group">
+                <label class="field-label" for="sel-edit-sampler">采样器</label>
+                <select id="sel-edit-sampler" class="well-select">
+                  <option value="euler">Euler</option>
+                  <option value="er_sde">ER-SDE</option>
+                  <option value="lcm">LCM</option>
+                </select>
+              </div>
+              <div class="field-group">
+                <label class="field-label" for="sel-edit-scheduler">调度器</label>
+                <select id="sel-edit-scheduler" class="well-select">
+                  <option value="simple">Simple</option>
+                  <option value="sgm_uniform">SGM Uniform</option>
+                </select>
+              </div>
+            </div>
+            <div class="field-group" style="margin-top:8px;">
+              <div class="slider-top">
+                <label class="field-label" for="num-edit-seed">Seed (-1 随机)</label>
+                <label class="inline-switch-label">
+                  <span>锁定</span>
+                  <input type="checkbox" id="chk-edit-seed-lock" class="ios-switch">
+                </label>
+              </div>
+              <div class="seed-row">
+                <input type="number" id="num-edit-seed" class="well-input tabular-nums" value="-1">
+                <button type="button" id="btn-edit-seed-random" class="solid-compact-btn">随机</button>
+              </div>
+            </div>
+          </section>
+
+          <section class="inspector-section">
+            <div class="section-head">
+              <h2 class="section-title">模型与叠加</h2>
+            </div>
+            <div class="field-group">
+              <label class="field-label" for="sel-edit-dit">DiT 模型</label>
+              <select id="sel-edit-dit" class="well-select"></select>
+            </div>
+            <div class="field-group">
+              <label class="field-label" for="sel-edit-te">文本编码器 (TE)</label>
+              <select id="sel-edit-te" class="well-select"></select>
+            </div>
+            <div class="field-group">
+              <label class="field-label" for="sel-edit-vae">VAE</label>
+              <select id="sel-edit-vae" class="well-select"></select>
+            </div>
+            <label class="inline-switch-label" style="justify-content:space-between;width:100%;margin-top:6px;">
+              <span>同时叠加风格 LoRA 栈</span>
+              <input type="checkbox" id="chk-edit-stack-style-loras" class="ios-switch">
+            </label>
+            <p id="edit-style-loras-summary" class="hint-line" style="margin-top:4px;">当前风格 LoRA 栈为空</p>
+          </section>
+        </div>
+      </aside>
     </section>
 
     <!-- View 1.5: Regional Prompt Layout Designer -->
@@ -262,13 +542,16 @@
               <div class="field-group">
                 <label class="field-label" for="design-summary-caption">全局提示词 (summary.caption · 必填)</label>
                 <div class="prompt-input-wrap">
-                  <textarea id="design-summary-caption" class="well-textarea prompt-textarea" rows="4" placeholder="描述整体场景、构图、光线、材质与全局风格..."></textarea>
+                  <textarea id="design-summary-caption" class="well-textarea prompt-textarea" rows="4" placeholder="推荐用英文描述整体场景、构图、光线、材质与全局风格..."></textarea>
                   <button type="button" class="prompt-expand-btn" data-prompt-target="design-summary-caption" data-prompt-type="design_summary" data-prompt-title="全局提示词 (summary.caption)" aria-label="展开编辑全局提示词" title="展开大窗口编辑">
                     <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
                       <polyline points="15 3 21 3 21 9"/><polyline points="9 21 3 21 3 15"/>
                       <line x1="21" y1="3" x2="14" y2="10"/><line x1="3" y1="21" x2="10" y2="14"/>
                     </svg>
                   </button>
+                </div>
+                <div id="design-summary-cjk-warning" class="prompt-cjk-warning is-hidden" role="status">
+                  <span class="prompt-cjk-warning-text">检测到较长中文描述：MOSS-Image 容易将全中文长提示词直接当文字画出来，建议改用英文描述场景（需显示的中文用双引号包裹）。</span>
                 </div>
               </div>
 
@@ -409,6 +692,7 @@
       <nav class="lg-regular lg-capsule segmented-nav" role="tablist" aria-label="主视图切换">
         <div class="seg-thumb" id="nav-seg-thumb" aria-hidden="true"></div>
         <button type="button" class="seg-tab is-active" role="tab" aria-selected="true" data-view="studio">创作 Studio</button>
+        <button type="button" class="seg-tab" role="tab" aria-selected="false" data-view="edit">编辑 Edit</button>
         <button type="button" class="seg-tab" role="tab" aria-selected="false" data-view="design">设计 Design</button>
         <button type="button" class="seg-tab" role="tab" aria-selected="false" data-view="gallery">图库 Gallery</button>
         <button type="button" class="seg-tab" role="tab" aria-selected="false" data-view="loras">
@@ -464,13 +748,17 @@
           <div class="field-group">
             <label class="field-label" for="txt-positive">正向提示词 (Positive)</label>
             <div class="prompt-input-wrap">
-              <textarea id="txt-positive" class="well-textarea prompt-textarea" rows="4" placeholder="正向提示词"></textarea>
+              <textarea id="txt-positive" class="well-textarea prompt-textarea" rows="4" placeholder="推荐用英文描述画面；需画出的中文文字请用双引号包裹"></textarea>
               <button type="button" class="prompt-expand-btn" data-prompt-target="txt-positive" data-prompt-key="positive_prompt" data-prompt-type="positive" data-prompt-title="正向提示词 (Positive)" aria-label="展开编辑正向提示词" title="展开大窗口编辑">
                 <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
                   <polyline points="15 3 21 3 21 9"/><polyline points="9 21 3 21 3 15"/>
                   <line x1="21" y1="3" x2="14" y2="10"/><line x1="3" y1="21" x2="10" y2="14"/>
                 </svg>
               </button>
+            </div>
+            <div id="positive-cjk-warning" class="prompt-cjk-warning is-hidden" role="status">
+              <span class="prompt-cjk-warning-text">检测到较长中文描述：MOSS-Image 容易将全中文长提示词直接当文字画出来，建议改用英文描述场景（需显示的中文用双引号包裹）。</span>
+              <button type="button" id="btn-positive-cjk-polish" class="prompt-cjk-polish-btn is-hidden">一键 AI 润色为英文</button>
             </div>
           </div>
 
@@ -578,17 +866,17 @@
           <div class="slider-field">
             <div class="slider-top">
               <label class="field-label" for="rng-steps">采样步数 (Steps)</label>
-              <input type="number" id="num-steps" class="well-number tabular-nums" min="1" max="100" step="1" value="20">
+              <input type="number" id="num-steps" class="well-number tabular-nums" min="1" max="100" step="1" value="50">
             </div>
-            <input type="range" id="rng-steps" class="ios-slider" min="1" max="100" step="1" value="20">
+            <input type="range" id="rng-steps" class="ios-slider" min="1" max="100" step="1" value="50">
           </div>
 
           <div class="slider-field">
             <div class="slider-top">
               <label class="field-label" id="lbl-cfg-desc" for="rng-cfg-desc">CFG Scale</label>
-              <input type="number" id="num-cfg-desc" class="well-number tabular-nums" min="0" max="20" step="0.1" value="4.0">
+              <input type="number" id="num-cfg-desc" class="well-number tabular-nums" min="0" max="20" step="0.1" value="3.0">
             </div>
-            <input type="range" id="rng-cfg-desc" class="ios-slider" min="0" max="20" step="0.1" value="4.0">
+            <input type="range" id="rng-cfg-desc" class="ios-slider" min="0" max="20" step="0.1" value="3.0">
           </div>
 
           <div id="dual-cfg-controls" class="dual-cfg-controls is-hidden">
@@ -614,7 +902,7 @@
           <div class="section-head">
             <h2 class="section-title">高级参数</h2>
             <div class="section-meta-badges">
-              <span class="meta-pill tabular-nums" id="advanced-summary-pill">Euler · Simple</span>
+              <span class="meta-pill tabular-nums" id="advanced-summary-pill">Euler · Simple · Skip 22</span>
               <button type="button" id="btn-advanced-expand" class="disclosure-btn" aria-expanded="false" aria-label="展开高级参数">
                 <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
                   <polyline points="6 9 12 15 18 9"/>
@@ -627,10 +915,10 @@
             <div class="field-group">
               <div class="slider-top">
                 <span class="field-label">层跳过 (Layer Skip)</span>
-                <button type="button" id="btn-skip-clear" class="text-action-btn is-hidden">清除</button>
+                <button type="button" id="btn-skip-clear" class="text-action-btn">清除</button>
               </div>
               <div class="skip-chips-row" id="skip-layer-chips">
-                <button type="button" class="skip-chip" data-layer="22" aria-pressed="false">22</button>
+                <button type="button" class="skip-chip is-active" data-layer="22" aria-pressed="true">22</button>
                 <button type="button" class="skip-chip" data-layer="24" aria-pressed="false">24</button>
                 <button type="button" class="skip-chip" data-layer="26" aria-pressed="false">26</button>
               </div>
@@ -915,6 +1203,14 @@
                 <span class="ios-row-path tabular-nums" id="sys-lora-dir">--</span>
               </div>
               <div class="ios-row-stack">
+                <span class="ios-row-label">编辑 LoRA 目录</span>
+                <span class="ios-row-path tabular-nums" id="sys-edit-lora-dir">--</span>
+              </div>
+              <div class="ios-row-stack">
+                <span class="ios-row-label">默认编辑 LoRA</span>
+                <span class="ios-row-path tabular-nums" id="sys-default-edit-lora">--</span>
+              </div>
+              <div class="ios-row-stack">
                 <span class="ios-row-label">输出目录</span>
                 <span class="ios-row-path tabular-nums" id="sys-output-dir">--</span>
               </div>
@@ -968,6 +1264,7 @@
         <div id="detail-meta-body" class="detail-meta-scroll" role="region" aria-label="图像参数" tabindex="0"></div>
         <div class="detail-footer">
           <button type="button" id="btn-reimport-meta" class="lg-tinted lg-capsule detail-primary-btn">应用参数</button>
+          <button type="button" id="btn-detail-edit" class="solid-action-btn">编辑此图</button>
           <a id="btn-detail-download" class="solid-action-btn" download href="#">下载 PNG</a>
           <button type="button" id="btn-detail-delete" class="solid-danger-btn">删除</button>
         </div>
@@ -1127,13 +1424,16 @@
         <div class="field-group">
           <label class="field-label" for="region-caption-input">区域视觉描述 (caption · 必填)</label>
           <div class="prompt-input-wrap">
-            <textarea id="region-caption-input" class="well-textarea prompt-textarea" rows="3" placeholder="描述该区域的外观、材质、姿态、光线或字体排版样式..."></textarea>
+            <textarea id="region-caption-input" class="well-textarea prompt-textarea" rows="3" placeholder="推荐用英文描述该区域的外观、材质、姿态、光线或字体样式..."></textarea>
             <button type="button" class="prompt-expand-btn" data-prompt-target="region-caption-input" data-prompt-type="region_caption" data-prompt-title="区域视觉描述 (caption)" aria-label="展开编辑区域视觉描述" title="展开大窗口编辑">
               <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
                 <polyline points="15 3 21 3 21 9"/><polyline points="9 21 3 21 3 15"/>
                 <line x1="21" y1="3" x2="14" y2="10"/><line x1="3" y1="21" x2="10" y2="14"/>
               </svg>
             </button>
+          </div>
+          <div id="region-caption-cjk-warning" class="prompt-cjk-warning is-hidden" role="status">
+            <span class="prompt-cjk-warning-text">检测到较长中文描述：MOSS-Image 容易将全中文长提示词直接当文字画出来，建议改用英文描述场景（需显示的中文用双引号包裹）。</span>
           </div>
         </div>
 
@@ -1209,6 +1509,9 @@
         </div>
       </div>
       <textarea id="prompt-modal-textarea" class="well-textarea prompt-editor-textarea" placeholder="在此查看或编辑完整提示词..."></textarea>
+      <div id="prompt-modal-cjk-warning" class="prompt-cjk-warning is-hidden" role="status">
+        <span class="prompt-cjk-warning-text">检测到较长中文描述：MOSS-Image 容易将全中文长提示词直接当文字画出来，建议改用英文描述场景（需显示的中文用双引号包裹）。</span>
+      </div>
       <div class="prompt-editor-footer">
         <span class="hint-line">修改实时同步 · Esc 关闭 · Ctrl+Enter 生成</span>
         <div class="prompt-editor-actions">

@@ -36,6 +36,14 @@ struct LoraModule {
     }
 };
 
+struct LoraHeaderMeta {
+    std::string adapter_format;
+    std::string edit_contract;
+    bool has_control_channels = false;
+};
+
+Result<LoraHeaderMeta> inspect_lora_header_meta(const std::string& utf8_path);
+
 class LoraWeights {
 public:
     static Result<LoraWeights> load_from_safetensors(const std::string& utf8_path, float strength = 1.0f);
@@ -43,10 +51,15 @@ public:
     const std::string& path() const { return path_; }
     float strength() const { return strength_; }
     const std::vector<LoraModule>& modules() const { return modules_; }
+    const std::string& adapter_format() const { return adapter_format_; }
+    const std::string& edit_contract() const { return edit_contract_; }
+    bool is_moss_edit_lora() const { return adapter_format_ == "moss-edit-lora"; }
 
 private:
     std::string path_;
     float strength_ = 1.0f;
+    std::string adapter_format_;
+    std::string edit_contract_;
     std::vector<LoraModule> modules_;
 };
 

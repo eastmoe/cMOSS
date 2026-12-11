@@ -114,7 +114,9 @@ std::string build_usage_text() {
         << "  --dit-dir <dir>      Override diffusion models directory\n"
         << "  --te-path <path>     Override default text encoder path/directory\n"
         << "  --vae-path <path>    Override default VAE path/directory\n"
-        << "  --lora-dir <dir>     Override LoRA directory\n"
+        << "  --lora-dir <dir>        Override LoRA directory\n"
+        << "  --edit-lora-dir <dir>   Override Edit LoRA directory\n"
+        << "  --edit-lora-path <path> Override default Edit LoRA path/directory\n"
         << "  --output-dir <dir>   Override output PNG directory\n"
         << "  --web-dir <dir>      Optional disk web/ override for development\n"
         << "  --open               Open WebUI in default browser on startup (overrides config)\n"
@@ -291,6 +293,17 @@ int main() {
             }
         } else if (args[i] == "--lora-dir" && i + 1 < args.size()) {
             paths.lora_dir = args[++i];
+        } else if (args[i] == "--edit-lora-dir" && i + 1 < args.size()) {
+            paths.edit_lora_dir = args[++i];
+        } else if (args[i] == "--edit-lora-path" && i + 1 < args.size()) {
+            const std::string p = args[++i];
+            std::error_code ec;
+            std::filesystem::path fsp(std::u8string(p.begin(), p.end()));
+            if (std::filesystem::is_directory(fsp, ec)) {
+                paths.edit_lora_dir = p;
+            } else {
+                paths.default_edit_lora_path = p;
+            }
         } else if (args[i] == "--output-dir" && i + 1 < args.size()) {
             paths.output_dir = args[++i];
         } else if (args[i] == "--web-dir" && i + 1 < args.size()) {

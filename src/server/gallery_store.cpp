@@ -168,7 +168,7 @@ nlohmann::json GalleryStore::list_page(int page, int page_size, const std::strin
             if (!q_lower.empty()) {
                 bool match = (to_lower_ascii(rf.rel_id).find(q_lower) != std::string::npos);
                 if (!match && cached.has_meta) {
-                    const std::string dumped = to_lower_ascii(cached.meta.dump());
+                    const std::string dumped = to_lower_ascii(cached.meta.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace));
                     match = (dumped.find(q_lower) != std::string::npos);
                 }
                 if (!match) continue;

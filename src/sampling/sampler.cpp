@@ -26,9 +26,17 @@ float sigma_to_er_lambda(float sigma) {
     return s / (1.0f - s);
 }
 
+struct ResolvedRefCaches {
+    const MossRefKvCache* pos_kv = nullptr;
+    const MossRefKvCache* qual_kv = nullptr;
+    const MossRefKvCache* neg_kv = nullptr;
+    const std::vector<ReferenceLatent>* no_kv_refs = nullptr;
+};
+
 Status predict_denoised(
     const MossDiT& dit,
     const ConditioningSet& conds,
+    const ResolvedRefCaches& ref_caches,
     const SamplingConfig& cfg,
     const FlowMatchSchedule& sched,
     const std::vector<float>& x_nchw,
@@ -37,7 +45,8 @@ Status predict_denoised(
     float sigma,
     VramArena& arena,
     std::vector<float>& out_denoised,
-    cudaStream_t stream) {
+    cudaStream_t stream,
+    const std::atomic<bool>* cancel_flag) {
     const size_t n = x_nchw.size();
     const float sigma_start = sched.percent_to_sigma(cfg.slg_start_percent);
     const float sigma_end = sched.percent_to_sigma(cfg.slg_end_percent);
@@ -51,7 +60,7 @@ Status predict_denoised(
     std::vector<float> v_pos(n, 0.0f);
     CMOSS_RETURN_IF_ERROR(dit.forward(
         x_nchw.data(), H_lat, W_lat, sigma, conds.pos, conds.pos_len,
-        empty_skip, arena, v_pos.data(), false, stream));
+        empty_skip, arena, v_pos.data(), false, stream, ref_caches.pos_kv, ref_caches.no_kv_refs, cancel_flag));
 
     std::vector<float> v_out(n, 0.0f);
 
@@ -63,7 +72,8 @@ Status predict_denoised(
             std::vector<float> v_neg(n, 0.0f);
             CMOSS_RETURN_IF_ERROR(dit.forward(
                 x_nchw.data(), H_lat, W_lat, sigma, conds.neg, conds.neg_len,
-                use_slg ? cfg.skip_layers : empty_skip, arena, v_neg.data(), false, stream));
+                use_slg ? cfg.skip_layers : empty_skip, arena, v_neg.data(), false, stream,
+                ref_caches.neg_kv, ref_caches.no_kv_refs, cancel_flag));
             for (size_t i = 0; i < n; ++i) {
                 v_out[i] = v_neg[i] + cfg.cfg_desc * (v_pos[i] - v_neg[i]);
             }
@@ -79,7 +89,7 @@ Status predict_denoised(
             std::vector<float> v_qual(n, 0.0f);
             CMOSS_RETURN_IF_ERROR(dit.forward(
                 x_nchw.data(), H_lat, W_lat, sigma, conds.qual, conds.qual_len,
-                empty_skip, arena, v_qual.data(), false, stream));
+                empty_skip, arena, v_qual.data(), false, stream, ref_caches.qual_kv, ref_caches.no_kv_refs, cancel_flag));
 
             if (prune_neg || !conds.neg || conds.neg_len <= 0) {
                 for (size_t i = 0; i < n; ++i) {
@@ -89,7 +99,8 @@ Status predict_denoised(
                 std::vector<float> v_neg(n, 0.0f);
                 CMOSS_RETURN_IF_ERROR(dit.forward(
                     x_nchw.data(), H_lat, W_lat, sigma, conds.neg, conds.neg_len,
-                    use_slg ? cfg.skip_layers : empty_skip, arena, v_neg.data(), false, stream));
+                    use_slg ? cfg.skip_layers : empty_skip, arena, v_neg.data(), false, stream,
+                    ref_caches.neg_kv, ref_caches.no_kv_refs, cancel_flag));
 
                 if (cfg.dual_cfg_style == DualCfgStyle::Nested) {
                     for (size_t i = 0; i < n; ++i) {
@@ -124,11 +135,58 @@ Status sample_flow_matching(
     VramArena& arena,
     std::vector<float>& out_latent_nchw,
     StepCallback callback,
-    cudaStream_t stream) {
+    cudaStream_t stream,
+    const std::atomic<bool>* cancel_flag,
+    const std::function<Status()>& on_sampling_start) {
     const FlowMatchSchedule sched(5.0f, 1.0f, 1000);
     std::vector<float> sigmas = sched.generate_sigmas(cfg.scheduler, cfg.steps);
     if (sigmas.size() < 2) {
         return Status::Error(ErrorCode::InvalidArgument, "Steps must be >= 1");
+    }
+
+    const size_t arena_pmark = arena.persistent_mark();
+    struct PersistentGuard {
+        VramArena& a;
+        size_t mark;
+        ~PersistentGuard() { a.reset_persistent(mark); }
+    } p_guard{arena, arena_pmark};
+
+    MossRefKvCache kv_pos, kv_qual, kv_neg;
+    ResolvedRefCaches ref_caches;
+    if (conds.ref_latents && !conds.ref_latents->empty()) {
+        if (conds.edit_format == EditFormat::AiToolkitNoKvCache) {
+            ref_caches.no_kv_refs = conds.ref_latents;
+        } else if (conds.edit_format == EditFormat::MossImageEdit) {
+            CMOSS_RETURN_IF_ERROR(dit.build_ref_kv_cache(
+                *conds.ref_latents, EditFormat::MossImageEdit, 0, arena, kv_pos, stream, cancel_flag));
+            ref_caches.pos_kv = &kv_pos;
+            ref_caches.qual_kv = &kv_pos;
+            ref_caches.neg_kv = &kv_pos;
+        } else {
+            CMOSS_RETURN_IF_ERROR(dit.build_ref_kv_cache(
+                *conds.ref_latents, EditFormat::AiToolkit, conds.pos_len, arena, kv_pos, stream, cancel_flag));
+            ref_caches.pos_kv = &kv_pos;
+            if (conds.qual && conds.qual_len > 0) {
+                if (conds.qual_len == conds.pos_len) {
+                    ref_caches.qual_kv = &kv_pos;
+                } else {
+                    CMOSS_RETURN_IF_ERROR(dit.build_ref_kv_cache(
+                        *conds.ref_latents, EditFormat::AiToolkit, conds.qual_len, arena, kv_qual, stream, cancel_flag));
+                    ref_caches.qual_kv = &kv_qual;
+                }
+            }
+            if (conds.neg && conds.neg_len > 0) {
+                if (conds.neg_len == conds.pos_len) {
+                    ref_caches.neg_kv = &kv_pos;
+                } else if (ref_caches.qual_kv == &kv_qual && conds.neg_len == conds.qual_len) {
+                    ref_caches.neg_kv = &kv_qual;
+                } else {
+                    CMOSS_RETURN_IF_ERROR(dit.build_ref_kv_cache(
+                        *conds.ref_latents, EditFormat::AiToolkit, conds.neg_len, arena, kv_neg, stream, cancel_flag));
+                    ref_caches.neg_kv = &kv_neg;
+                }
+            }
+        }
     }
 
     const size_t n = static_cast<size_t>(dit.config().latent_channels * H_lat * W_lat);
@@ -138,6 +196,13 @@ Status sample_flow_matching(
 
     const int n_steps = static_cast<int>(sigmas.size()) - 1;
     std::vector<float> denoised(n);
+    if (on_sampling_start) {
+        CMOSS_RETURN_IF_ERROR(on_sampling_start());
+    }
+    auto predict = [&](float sigma) {
+        return predict_denoised(dit, conds, ref_caches, cfg, sched, x, H_lat, W_lat,
+                                sigma, arena, denoised, stream, cancel_flag);
+    };
 
     if (cfg.sampler == SamplerType::Euler) {
         std::vector<float> noise_buf(n);
@@ -151,7 +216,7 @@ Status sample_flow_matching(
                 for (size_t k = 0; k < n; ++k) x[k] += noise_buf[k] * noise_amp;
             }
 
-            CMOSS_RETURN_IF_ERROR(predict_denoised(dit, conds, cfg, sched, x, H_lat, W_lat, sigma_hat, arena, denoised, stream));
+            CMOSS_RETURN_IF_ERROR(predict(sigma_hat));
             if (callback && !callback(i, n_steps, sigmas[static_cast<size_t>(i)], denoised)) {
                 return Status::Error(ErrorCode::Cancelled, "Sampling cancelled");
             }
@@ -172,7 +237,7 @@ Status sample_flow_matching(
         for (int i = 0; i < n_steps; ++i) {
             const float s_cur = sigmas[static_cast<size_t>(i)];
             const float s_next = sigmas[static_cast<size_t>(i + 1)];
-            CMOSS_RETURN_IF_ERROR(predict_denoised(dit, conds, cfg, sched, x, H_lat, W_lat, s_cur, arena, denoised, stream));
+            CMOSS_RETURN_IF_ERROR(predict(s_cur));
             if (callback && !callback(i, n_steps, s_cur, denoised)) {
                 return Status::Error(ErrorCode::Cancelled, "Sampling cancelled");
             }
@@ -206,7 +271,7 @@ Status sample_flow_matching(
     for (int i = 0; i < n_steps; ++i) {
         const float s_cur = sigmas[static_cast<size_t>(i)];
         const float s_next = sigmas[static_cast<size_t>(i + 1)];
-        CMOSS_RETURN_IF_ERROR(predict_denoised(dit, conds, cfg, sched, x, H_lat, W_lat, s_cur, arena, denoised, stream));
+        CMOSS_RETURN_IF_ERROR(predict(s_cur));
         if (callback && !callback(i, n_steps, s_cur, denoised)) {
             return Status::Error(ErrorCode::Cancelled, "Sampling cancelled");
         }

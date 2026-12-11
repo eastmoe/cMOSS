@@ -182,11 +182,16 @@ Status write_commented_ini(const fs::path& ini_file, const ServerConfig& cfg) {
         << "# 【填目录路径】VAE 解码器 (FLUX.2) 所在文件夹（扫描其中的 .safetensors），示例: C:\\models\\vae\n"
         << "vae_dir = " << cfg.paths.vae_dir << "\n"
         << "# 【填文件地址，可选】默认 VAE 模型文件的完整路径，或相对于 vae_dir 的文件名；留空则从 vae_dir 自动选择\n"
-        << "# 示例: C:\\models\\vae\\flux2-vae.safetensors\n"
+        << "# 示例: C:\\models\\vae\\flux2-vae_small.safetensors\n"
         << "default_vae_path = " << cfg.paths.default_vae_path << "\n"
         << "# 【填目录路径，可选】LoRA 所在根目录（支持递归扫描子目录及同名 .png/.jpg/.webp 预览图；无需 LoRA 可留空）\n"
         << "# 示例: C:\\models\\loras\n"
-        << "lora_dir = " << cfg.paths.lora_dir << "\n\n"
+        << "lora_dir = " << cfg.paths.lora_dir << "\n"
+        << "# 【填目录路径，可选】图像编辑 / 参考 LoRA 专用目录（与风格 LoRA 隔离；无需编辑功能可留空）\n"
+        << "# 示例: C:\\models\\edit_loras\n"
+        << "edit_lora_dir = " << cfg.paths.edit_lora_dir << "\n"
+        << "# 【填文件地址，可选】默认图像编辑 LoRA 文件路径（或相对于 edit_lora_dir 的文件名）；留空则从 edit_lora_dir 自动选择\n"
+        << "default_edit_lora_path = " << cfg.paths.default_edit_lora_path << "\n\n"
         << "[memory]\n"
         << "# 空闲时保留上次未应用 LoRA 的 DiT 权重，可在显存不足时自动释放（true / false）\n"
         << "keep_dit_on_gpu = " << (cfg.keep_dit_on_gpu ? "true" : "false") << "\n"
@@ -257,6 +262,8 @@ Result<ServerConfig> load_or_create_server_ini(
     cfg.paths.vae_dir.clear();
     cfg.paths.default_vae_path.clear();
     cfg.paths.lora_dir.clear();
+    cfg.paths.edit_lora_dir.clear();
+    cfg.paths.default_edit_lora_path.clear();
     cfg.paths.output_dir = "outputs";
     cfg.paths.web_dir_override.clear();
 
@@ -362,6 +369,8 @@ Result<ServerConfig> load_or_create_server_ini(
             else if (key == "vae_dir") cfg.paths.vae_dir = val;
             else if (key == "default_vae_path") cfg.paths.default_vae_path = val;
             else if (key == "lora_dir") cfg.paths.lora_dir = val;
+            else if (key == "edit_lora_dir") cfg.paths.edit_lora_dir = val;
+            else if (key == "default_edit_lora_path") cfg.paths.default_edit_lora_path = val;
             else return ini_parse_error(line_no, "[models] 中存在未知配置项: " + key);
         } else if (section == "memory") {
             if (key == "keep_dit_on_gpu") {
@@ -514,6 +523,7 @@ Result<ServerConfig> load_or_create_server_ini(
     cfg.paths.te_dir = resolve_relative_if_needed(cfg.paths.te_dir, base_dir_for_relative);
     cfg.paths.vae_dir = resolve_relative_if_needed(cfg.paths.vae_dir, base_dir_for_relative);
     cfg.paths.lora_dir = resolve_relative_if_needed(cfg.paths.lora_dir, base_dir_for_relative);
+    cfg.paths.edit_lora_dir = resolve_relative_if_needed(cfg.paths.edit_lora_dir, base_dir_for_relative);
     cfg.paths.output_dir = resolve_relative_if_needed(cfg.paths.output_dir, base_dir_for_relative);
     cfg.paths.web_dir_override = resolve_relative_if_needed(cfg.paths.web_dir_override, base_dir_for_relative);
 
@@ -525,6 +535,9 @@ Result<ServerConfig> load_or_create_server_ini(
     }
     if (cfg.paths.vae_dir.empty() && !cfg.paths.default_vae_path.empty()) {
         cfg.paths.default_vae_path = resolve_relative_if_needed(cfg.paths.default_vae_path, base_dir_for_relative);
+    }
+    if (cfg.paths.edit_lora_dir.empty() && !cfg.paths.default_edit_lora_path.empty()) {
+        cfg.paths.default_edit_lora_path = resolve_relative_if_needed(cfg.paths.default_edit_lora_path, base_dir_for_relative);
     }
     return cfg;
 }

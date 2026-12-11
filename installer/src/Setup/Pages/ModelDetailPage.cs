@@ -34,6 +34,7 @@ namespace cMOSS.Installer.Setup.Pages
         private TextBox _tePathBox;
         private TextBox _vaePathBox;
         private TextBox _loraDirBox;
+        private TextBox _editLoraPathBox;
         private TextBlock _ditBadgeText;
         private Border _ditBadge;
         private TextBlock _teBadgeText;
@@ -42,6 +43,10 @@ namespace cMOSS.Installer.Setup.Pages
         private Border _vaeBadge;
         private TextBlock _loraBadgeText;
         private Border _loraBadge;
+        private TextBlock _editLoraBadgeText;
+        private Border _editLoraBadge;
+        private Button _dlEditLoraBtn;
+        private TextBlock _dlEditLoraStatusText;
         private TextBlock _manualSummaryText;
 
         private SetupState _state;
@@ -101,14 +106,16 @@ namespace cMOSS.Installer.Setup.Pages
             _teCombo = AddModelSelectorRow(coreCard, "文本编码器 (TE)", "文本编码器 (Qwen3.5-9B) 说明",
                 "• w4a8_gptq: 推荐 8–12 GB 显存\n• int8_convrot: 均衡画质与显存\n• bf16: 全精度，需 20 GB+ 显存/内存");
             _vaeCombo = AddModelSelectorRow(coreCard, "VAE 解码器", "VAE 解码器 (FLUX.2) 说明",
-                "• flux2-vae.safetensors: 标准 FLUX.2 VAE（推荐）\n• flux2-vae_small.safetensors: 轻量版");
+                "• flux2-vae_small.safetensors: 轻量 FLUX.2 VAE（推荐）\n• flux2-vae.safetensors: 标准版");
             panel.Children.Add(FluentTheme.CreateCard(coreCard, new Thickness(16, 14, 16, 10), new Thickness(0, 0, 0, 12)));
 
-            // Card 2: Optional LoRAs
+            // Card 2: Edit & Optional LoRAs
             StackPanel loraCard = new StackPanel();
             StackPanel loraHead = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(0, 0, 0, 8) };
-            loraHead.Children.Add(FluentTheme.CreateText("可选 LoRA", 13.5, true));
-            loraHead.Children.Add(FluentTheme.CreateHelpButton("可选 LoRA 说明", "LoRA 为可选项。若不勾选，将仅在安装目录下创建空的 models\\loras 文件夹。"));
+            loraHead.Children.Add(FluentTheme.CreateText("图像编辑与可选 LoRA", 13.5, true));
+            loraHead.Children.Add(FluentTheme.CreateHelpButton("编辑与可选 LoRA 说明",
+                "• 官方编辑 LoRA 默认勾选，下载至 models\\edit_loras，用于启用「编辑 Edit」工作区。\n" +
+                "• 其余风格/控制 LoRA 为可选项，下载至 models\\loras。"));
             loraCard.Children.Add(loraHead);
             _loraCheckPanel = new StackPanel();
             loraCard.Children.Add(_loraCheckPanel);
@@ -239,7 +246,7 @@ namespace cMOSS.Installer.Setup.Pages
             _vaePathBox = AddManualModelCard(
                 panel,
                 "VAE 解码器",
-                "支持 .safetensors（FLUX.2 VAE，如 flux2-vae.safetensors）",
+                "支持 .safetensors（推荐 FLUX.2 VAE Small，如 flux2-vae_small.safetensors）",
                 true,
                 "选择 FLUX.2 VAE 文件 (.safetensors)",
                 "选择 VAE 文件夹",
@@ -257,6 +264,41 @@ namespace cMOSS.Installer.Setup.Pages
                 null,
                 out _loraBadge,
                 out _loraBadgeText);
+
+            _editLoraPathBox = AddManualModelCard(
+                panel,
+                "编辑 / 参考 LoRA（可选）",
+                "可选择官方编辑 LoRA 文件（如 moss_image_edit_lora_rank_64_bf16.safetensors）或专用 edit_loras 目录。\n若本地尚未下载，可点击下方按钮直接下载官方编辑 LoRA 到 models\\edit_loras。",
+                true,
+                "选择编辑 LoRA 文件 (.safetensors)",
+                "选择编辑 LoRA 目录",
+                new[] { new NativeMethods.COMDLG_FILTERSPEC { pszName = "Safetensors (*.safetensors)", pszSpec = "*.safetensors" } },
+                out _editLoraBadge,
+                out _editLoraBadgeText);
+
+            // Inline shortcut bar for downloading official edit LoRA or clearing
+            Grid editActionBar = new Grid { Margin = new Thickness(0, -4, 0, 8) };
+            editActionBar.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+            editActionBar.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            editActionBar.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+            _dlEditLoraBtn = new Button { Content = "下载官方编辑 LoRA (~284 MB)", Margin = new Thickness(0, 0, 10, 0) };
+            _dlEditLoraBtn.SetResourceReference(FrameworkElement.StyleProperty, "StandardButtonStyle");
+            _dlEditLoraBtn.Click += (s, e) => DownloadEditLoraInline();
+            editActionBar.Children.Add(_dlEditLoraBtn);
+
+            _dlEditLoraStatusText = FluentTheme.CreateText("", 11.5, false, "TextSecondaryBrush");
+            _dlEditLoraStatusText.VerticalAlignment = VerticalAlignment.Center;
+            Grid.SetColumn(_dlEditLoraStatusText, 1);
+            editActionBar.Children.Add(_dlEditLoraStatusText);
+
+            Button clearEditBtn = new Button { Content = "清空" };
+            clearEditBtn.SetResourceReference(FrameworkElement.StyleProperty, "SubtleButtonStyle");
+            clearEditBtn.Click += (s, e) => { _editLoraPathBox.Text = ""; };
+            Grid.SetColumn(clearEditBtn, 2);
+            editActionBar.Children.Add(clearEditBtn);
+
+            panel.Children.Add(editActionBar);
 
             return panel;
         }
@@ -380,6 +422,30 @@ namespace cMOSS.Installer.Setup.Pages
 
             if (Directory.Exists(vae)) _vaePathBox.Text = vae;
             if (Directory.Exists(loras)) _loraDirBox.Text = loras;
+
+            string editLorasDir = Path.Combine(picked, "edit_loras");
+            string foundEditFile = ProbeEditLoraFile(editLorasDir);
+            if (string.IsNullOrEmpty(foundEditFile)) foundEditFile = ProbeEditLoraFile(loras);
+            if (!string.IsNullOrEmpty(foundEditFile))
+            {
+                _editLoraPathBox.Text = foundEditFile;
+            }
+            else if (Directory.Exists(editLorasDir))
+            {
+                _editLoraPathBox.Text = editLorasDir;
+            }
+        }
+
+        private static string ProbeEditLoraFile(string dir)
+        {
+            if (string.IsNullOrEmpty(dir) || !Directory.Exists(dir)) return "";
+            try
+            {
+                string[] files = Directory.GetFiles(dir, "moss_image_edit*.safetensors", SearchOption.AllDirectories);
+                if (files != null && files.Length > 0) return files[0];
+            }
+            catch { }
+            return "";
         }
 
         private void RefreshManualValidation()
@@ -407,6 +473,33 @@ namespace cMOSS.Installer.Setup.Pages
                 _loraBadgeText.Text = "目录不存在";
                 _loraBadgeText.SetResourceReference(TextBlock.ForegroundProperty, "WarningBrush");
                 _loraBadge.SetResourceReference(Border.BackgroundProperty, "WarningBgBrush");
+            }
+
+            string editLora = (_editLoraPathBox.Text ?? "").Trim();
+            if (string.IsNullOrEmpty(editLora))
+            {
+                _editLoraBadgeText.Text = "使用默认 models\\edit_loras";
+                _editLoraBadgeText.SetResourceReference(TextBlock.ForegroundProperty, "InfoBrush");
+                _editLoraBadge.SetResourceReference(Border.BackgroundProperty, "InfoBgBrush");
+            }
+            else if (File.Exists(editLora))
+            {
+                _editLoraBadgeText.Text = "已选编辑 LoRA";
+                _editLoraBadgeText.SetResourceReference(TextBlock.ForegroundProperty, "SuccessBrush");
+                _editLoraBadge.SetResourceReference(Border.BackgroundProperty, "SuccessBgBrush");
+            }
+            else if (Directory.Exists(editLora))
+            {
+                int cnt = ConfigIniWriter.ScanModelCount(editLora, ".safetensors");
+                _editLoraBadgeText.Text = cnt > 0 ? string.Format("目录内含 {0} 个模型", cnt) : "目录有效（空）";
+                _editLoraBadgeText.SetResourceReference(TextBlock.ForegroundProperty, cnt > 0 ? "SuccessBrush" : "InfoBrush");
+                _editLoraBadge.SetResourceReference(Border.BackgroundProperty, cnt > 0 ? "SuccessBgBrush" : "InfoBgBrush");
+            }
+            else
+            {
+                _editLoraBadgeText.Text = "路径无效";
+                _editLoraBadgeText.SetResourceReference(TextBlock.ForegroundProperty, "WarningBrush");
+                _editLoraBadge.SetResourceReference(Border.BackgroundProperty, "WarningBgBrush");
             }
         }
 
@@ -464,6 +557,7 @@ namespace cMOSS.Installer.Setup.Pages
                 _tePathBox.Text = state.ManualTePath ?? "";
                 _vaePathBox.Text = state.ManualVaePath ?? "";
                 _loraDirBox.Text = state.ManualLoraDir ?? "";
+                _editLoraPathBox.Text = state.ManualEditLoraPath ?? "";
                 RefreshManualValidation();
                 return;
             }
@@ -520,15 +614,36 @@ namespace cMOSS.Installer.Setup.Pages
                     if (item.IsRecommended) vaeRec = _vaeCombo.Items.Count;
                     _vaeCombo.Items.Add(cbi);
                 }
-                else if (item.Category == ModelCategory.LoRA)
+            }
+
+            // Render EditLoRA first (recommended / checked by default), then optional LoRA
+            foreach (ModelCatalogItem item in cat.Items)
+            {
+                if (item.Category != ModelCategory.EditLoRA) continue;
+                string lbl = item.IsRecommended ? (item.DisplayLabel + " [推荐 · 图像编辑]") : item.DisplayLabel;
+                CheckBox chk = new CheckBox
                 {
-                    CheckBox chk = new CheckBox { Content = item.DisplayLabel, ToolTip = item.Description, Tag = item, Margin = new Thickness(0, 2, 0, 4) };
-                    chk.SetResourceReference(FrameworkElement.StyleProperty, "FluentCheckBoxStyle");
-                    chk.Checked += (s, e) => UpdateTotalSize();
-                    chk.Unchecked += (s, e) => UpdateTotalSize();
-                    _loraChecks.Add(chk);
-                    _loraCheckPanel.Children.Add(chk);
-                }
+                    Content = lbl,
+                    ToolTip = item.Description,
+                    Tag = item,
+                    IsChecked = item.IsRecommended,
+                    Margin = new Thickness(0, 2, 0, 4)
+                };
+                chk.SetResourceReference(FrameworkElement.StyleProperty, "FluentCheckBoxStyle");
+                chk.Checked += (s, e) => UpdateTotalSize();
+                chk.Unchecked += (s, e) => UpdateTotalSize();
+                _loraChecks.Add(chk);
+                _loraCheckPanel.Children.Add(chk);
+            }
+            foreach (ModelCatalogItem item in cat.Items)
+            {
+                if (item.Category != ModelCategory.LoRA) continue;
+                CheckBox chk = new CheckBox { Content = item.DisplayLabel, ToolTip = item.Description, Tag = item, Margin = new Thickness(0, 2, 0, 4) };
+                chk.SetResourceReference(FrameworkElement.StyleProperty, "FluentCheckBoxStyle");
+                chk.Checked += (s, e) => UpdateTotalSize();
+                chk.Unchecked += (s, e) => UpdateTotalSize();
+                _loraChecks.Add(chk);
+                _loraCheckPanel.Children.Add(chk);
             }
 
             if (_ditCombo.Items.Count > 0) _ditCombo.SelectedIndex = ditRec;
@@ -703,6 +818,62 @@ namespace cMOSS.Installer.Setup.Pages
             }
         }
 
+        private void DownloadEditLoraInline()
+        {
+            if (_isDownloading || _state == null) return;
+            ModelCatalogItem item = ModelCatalog.GetDefaultEditLoraItem(_state.CatalogResult);
+            if (item == null) return;
+
+            string destDir = Path.Combine(_state.InstallDir, "models", "edit_loras");
+            Directory.CreateDirectory(destDir);
+            string destPath = Path.Combine(destDir, item.FileName);
+
+            _isDownloading = true;
+            _dlEditLoraBtn.IsEnabled = false;
+            _dlEditLoraStatusText.Text = "正在连接 ModelScope 下载编辑 LoRA...";
+            if (_host != null) _host.RefreshNavButtons();
+
+            _dlCts = new CancellationTokenSource();
+            _downloader = new ModelDownloader();
+            List<DownloadTaskItem> tasks = new List<DownloadTaskItem>
+            {
+                new DownloadTaskItem { CatalogItem = item, DestinationPath = destPath }
+            };
+
+            Task.Run(() => _downloader.DownloadAll(
+                tasks,
+                _dlCts.Token,
+                (info) =>
+                {
+                    _root.Dispatcher.BeginInvoke(new Action(() =>
+                    {
+                        double pct = info.OverallTotal > 0 ? (info.OverallBytes * 100.0 / info.OverallTotal) : 0;
+                        _dlEditLoraStatusText.Text = string.Format("下载中 {0:F0}% ({1} / {2})",
+                            Math.Min(100, pct),
+                            FluentTheme.FormatBytes((ulong)info.OverallBytes),
+                            FluentTheme.FormatBytes((ulong)info.OverallTotal));
+                    }));
+                },
+                null)).ContinueWith(t =>
+            {
+                _root.Dispatcher.Invoke(() =>
+                {
+                    _isDownloading = false;
+                    _dlEditLoraBtn.IsEnabled = true;
+                    if (t.Exception != null)
+                    {
+                        _dlEditLoraStatusText.Text = "下载失败: " + t.Exception.GetBaseException().Message;
+                    }
+                    else
+                    {
+                        _editLoraPathBox.Text = destPath;
+                        _dlEditLoraStatusText.Text = "已下载并自动填入路径";
+                    }
+                    if (_host != null) _host.RefreshNavButtons();
+                });
+            });
+        }
+
         public bool OnNext(SetupState state, IWizardHost host)
         {
             if (_isDownloading) return false;
@@ -713,10 +884,12 @@ namespace cMOSS.Installer.Setup.Pages
                 state.ManualTePath = (_tePathBox.Text ?? "").Trim();
                 state.ManualVaePath = (_vaePathBox.Text ?? "").Trim();
                 state.ManualLoraDir = (_loraDirBox.Text ?? "").Trim();
+                state.ManualEditLoraPath = (_editLoraPathBox.Text ?? "").Trim();
             }
 
-            // Ensure default models\loras directory always exists (Requirement 4)
+            // Ensure default models\loras and models\edit_loras directories always exist
             Directory.CreateDirectory(Path.Combine(state.InstallDir, "models", "loras"));
+            Directory.CreateDirectory(Path.Combine(state.InstallDir, "models", "edit_loras"));
 
             SaveModelConfigToDisk(state);
             return true;

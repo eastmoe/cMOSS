@@ -158,7 +158,7 @@ function addMetaBlock(container, label, value, copyOpts = null) {
   container.appendChild(block);
 }
 
-export function openDetailModal(item, { onReimport, onDeleted, onToast }) {
+export function openDetailModal(item, { onReimport, onEdit, onDeleted, onToast }) {
   currentDetailItem = item;
   const backdrop = document.getElementById('detail-modal-backdrop');
   const img = document.getElementById('detail-img');
@@ -167,6 +167,7 @@ export function openDetailModal(item, { onReimport, onDeleted, onToast }) {
   const metaBody = document.getElementById('detail-meta-body');
   const dlBtn = document.getElementById('btn-detail-download');
   const reimportBtn = document.getElementById('btn-reimport-meta');
+  const editBtn = document.getElementById('btn-detail-edit');
   const deleteBtn = document.getElementById('btn-detail-delete');
 
   img.src = item.url;
@@ -231,6 +232,12 @@ export function openDetailModal(item, { onReimport, onDeleted, onToast }) {
       onReimport?.(m);
     }
   };
+  if (editBtn) {
+    editBtn.onclick = () => {
+      backdrop.classList.add('is-hidden');
+      onEdit?.(item);
+    };
+  }
   deleteBtn.onclick = async () => {
     if (!item.id) return;
     await deleteGalleryItem(item.id);

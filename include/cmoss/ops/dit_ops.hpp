@@ -127,10 +127,24 @@ Status dit_bidirectional_flash_attn_f32(
     const float* k_f32,
     const float* v_f32,
     float* out_f32,
-    int64_t seq_len,
+    int64_t seq_q,
+    int64_t seq_kv,
     int num_heads,
     int head_dim,
     cudaStream_t stream);
+
+inline Status dit_bidirectional_flash_attn_f32(
+    const float* q_f32,
+    const float* k_f32,
+    const float* v_f32,
+    float* out_f32,
+    int64_t seq_len,
+    int num_heads,
+    int head_dim,
+    cudaStream_t stream) {
+    return dit_bidirectional_flash_attn_f32(
+        q_f32, k_f32, v_f32, out_f32, seq_len, seq_len, num_heads, head_dim, stream);
+}
 
 Status nchw_to_nhwc_f32(
     const float* src,
@@ -181,7 +195,7 @@ namespace sm70 {
 // head_dim=128. Workspace: 3 * seq * heads * 128 FP16 values and 3 * heads FP32 maxima.
 Status dit_flash_attn_mma884(
     const float* q, const float* k, const float* v, float* out,
-    void* packed, float* maxima, int seq, int heads, cudaStream_t stream);
+    void* packed, float* maxima, int query_len, int kv_len, int heads, cudaStream_t stream);
 
 } // namespace sm70
 } // namespace cmoss

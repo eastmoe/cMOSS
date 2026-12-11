@@ -11,6 +11,7 @@
 
 #include "cmoss/core/gpu_runtime.hpp"
 
+#include <atomic>
 #include <cstdint>
 #include <list>
 #include <string>
@@ -19,6 +20,31 @@
 namespace cmoss {
 
 enum class DiTAttention { Reference, FlashMma };
+
+enum class EditFormat {
+    MossImageEdit = 0,
+    AiToolkit,
+    AiToolkitNoKvCache
+};
+
+struct ReferenceLatent {
+    std::vector<float> nchw; // [128, H_lat, W_lat]
+    int64_t H_lat = 0;
+    int64_t W_lat = 0;
+};
+
+struct MossRefKvCache {
+    int64_t ref_len = 0;
+    EditFormat format = EditFormat::MossImageEdit;
+    int64_t text_len_for_rope = 0;
+    bool on_gpu = false;
+    std::vector<const void*> k_gpu;               // per-layer [ref_len, dim] FP16 on arena
+    std::vector<const void*> v_gpu;               // per-layer [ref_len, dim] FP16 on arena
+    std::vector<std::vector<uint16_t>> k_host;    // per-layer [ref_len, dim] FP16 host fallback
+    std::vector<std::vector<uint16_t>> v_host;    // per-layer [ref_len, dim] FP16 host fallback
+
+    bool valid() const { return ref_len > 0 && (!k_gpu.empty() || !k_host.empty()); }
+};
 
 struct DiTOptions {
     DiTAttention attention = DiTAttention::FlashMma;
@@ -50,18 +76,31 @@ public:
         const SafetensorsReader& reader,
         VramArena& arena,
         PinnedStagingPool& staging,
-        cudaStream_t stream = nullptr);
+        cudaStream_t stream = nullptr,
+        const std::atomic<bool>* cancel_flag = nullptr);
     Status load(
         const GgufReader& reader,
         VramArena& arena,
         PinnedStagingPool& staging,
-        cudaStream_t stream = nullptr);
+        cudaStream_t stream = nullptr,
+        const std::atomic<bool>* cancel_flag = nullptr);
 
     Status apply_lora(
         const LoraWeights& lora,
         VramArena& arena,
         PinnedStagingPool& staging,
-        cudaStream_t stream = nullptr);
+        cudaStream_t stream = nullptr,
+        const std::atomic<bool>* cancel_flag = nullptr);
+
+    // Precomputes reference-image K/V prefix cache at t=0 across all 42 layers.
+    Status build_ref_kv_cache(
+        const std::vector<ReferenceLatent>& refs,
+        EditFormat format,
+        int64_t text_len_for_rope,
+        VramArena& arena,
+        MossRefKvCache& out_cache,
+        cudaStream_t stream = nullptr,
+        const std::atomic<bool>* cancel_flag = nullptr) const;
 
     // Evaluates v = DiT(x, sigma, context).
     // latent_nchw: [1, 128, H_lat, W_lat] (host or device depending on io_on_device).
@@ -78,7 +117,10 @@ public:
         VramArena& arena,
         float* out_velocity_nchw,
         bool io_on_device = false,
-        cudaStream_t stream = nullptr) const;
+        cudaStream_t stream = nullptr,
+        const MossRefKvCache* ref_kv = nullptr,
+        const std::vector<ReferenceLatent>* ref_latents_no_kv = nullptr,
+        const std::atomic<bool>* cancel_flag = nullptr) const;
 
     const MossDiTConfig& config() const { return cfg_; }
     bool is_fused_qkv() const { return fused_qkv_; }
@@ -183,7 +225,8 @@ private:
         const std::unordered_map<std::string, ComfyQuantMeta>& cq_map,
         VramArena& arena,
         PinnedStagingPool& staging,
-        cudaStream_t stream);
+        cudaStream_t stream,
+        const std::atomic<bool>* cancel_flag);
 
     Status run_linear(
         const LinearWeight& w,

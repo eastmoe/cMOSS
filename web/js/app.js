@@ -17,16 +17,36 @@ import {
   isDesignEditorActive,
   onDesignViewActivated,
 } from './design_studio.js';
+import {
+  initEditStudio,
+  renderEditInspectorVisibility,
+  sendImageToEdit,
+  syncEditModels,
+} from './edit_studio.js';
 import { initGlassPhysics } from './glass_physics.js';
 import { closeLoraInfoCard, initLoraInfoCard, renderActiveLoras, renderLoraLibrary } from './lora_picker.js';
 import { basenameOf, parsePngCmossMeta } from './metadata_parser.js';
 import {
   alignResolution32,
+  analyzeChinesePromptRisk,
   computeResolutionFromRatioAndMP,
   matchClosestRatio,
   saveAppearancePreferences,
   state,
 } from './state.js';
+
+function updatePromptCjkWarning(bannerId, text, inlinePolishBtnId = null) {
+  const banner = document.getElementById(bannerId);
+  if (!banner) return;
+  const risky = analyzeChinesePromptRisk(text).risky;
+  banner.classList.toggle('is-hidden', !risky);
+  if (inlinePolishBtnId) {
+    const btn = document.getElementById(inlinePolishBtnId);
+    if (btn) {
+      btn.classList.toggle('is-hidden', !risky || !state.aiPolish.enabled);
+    }
+  }
+}
 
 let activeEventSource = null;
 
@@ -70,6 +90,9 @@ function syncInspectorToggleUI() {
   if (state.view === 'studio') {
     btn.classList.remove('is-hidden');
     btn.classList.toggle('is-active', state.inspectorOpen);
+  } else if (state.view === 'edit') {
+    btn.classList.remove('is-hidden');
+    btn.classList.toggle('is-active', state.editInspectorOpen);
   } else if (state.view === 'design' && isDesignEditorActive()) {
     btn.classList.remove('is-hidden');
     btn.classList.toggle('is-active', state.designInspectorOpen);
@@ -82,6 +105,7 @@ function switchView(viewName) {
   closeLoraInfoCard();
   state.view = viewName;
   document.body.classList.toggle('view-is-studio', viewName === 'studio');
+  document.body.classList.toggle('view-is-edit', viewName === 'edit');
   document.body.classList.toggle('view-is-design', viewName === 'design');
 
   document.querySelectorAll('.seg-tab').forEach((tab) => {
@@ -96,7 +120,10 @@ function switchView(viewName) {
     pane.classList.toggle('is-active', pane.id === `view-${viewName}`);
   });
 
-  if (viewName === 'design') {
+  if (viewName === 'edit') {
+    renderEditInspectorVisibility();
+    syncEditModels();
+  } else if (viewName === 'design') {
     onDesignViewActivated();
   } else if (viewName === 'gallery') {
     loadGalleryPage(state.gallery.page, handleOpenGalleryDetail);
@@ -111,6 +138,15 @@ function handleOpenGalleryDetail(item) {
       reimportMetadata(meta);
       switchView('studio');
       showToast('已应用参数');
+    },
+    onEdit: (galleryItem) => {
+      sendImageToEdit({
+        imageUrl: galleryItem.url,
+        galleryId: galleryItem.id || '',
+        name: galleryItem.filename || 'gallery.png',
+        width: galleryItem.width || 1024,
+        height: galleryItem.height || 1024,
+      });
     },
     onDeleted: () => {
       showToast('已删除图像');
@@ -232,16 +268,16 @@ function syncRatioAndMPFromWH(w, h) {
   updateResolutionReadout();
 }
 
-function updateSkipLayersUI() {
-  const activeSet = new Set(state.params.skip_layers);
-  document.querySelectorAll('#skip-layer-chips .skip-chip').forEach((chip) => {
+function updateSkipLayersUI(params = state.params, prefix = '') {
+  const activeSet = new Set(params.skip_layers);
+  document.querySelectorAll(`#${prefix}skip-layer-chips .skip-chip`).forEach((chip) => {
     const layer = Number(chip.dataset.layer);
     const on = activeSet.has(layer);
     chip.classList.toggle('is-active', on);
     chip.setAttribute('aria-pressed', on ? 'true' : 'false');
   });
-  document.getElementById('btn-skip-clear').classList.toggle('is-hidden', state.params.skip_layers.length === 0);
-  updateAdvancedSummary();
+  document.getElementById(`btn-${prefix}skip-clear`).classList.toggle('is-hidden', activeSet.size === 0);
+  if (!prefix) updateAdvancedSummary();
 }
 
 function updateAdvancedSummary() {
@@ -305,6 +341,7 @@ function syncFormFromState() {
   updateDualCfgUI();
   updateSkipLayersUI();
   renderActiveLoras(handleLorasChanged);
+  updatePromptCjkWarning('positive-cjk-warning', p.positive_prompt, 'btn-positive-cjk-polish');
 }
 
 function syncAiPolishUI(aiPolishInfo) {
@@ -326,6 +363,7 @@ function syncAiPolishUI(aiPolishInfo) {
       ? `已启用 (${state.aiPolish.model || '未指定模型'})`
       : '未启用';
   }
+  updatePromptCjkWarning('positive-cjk-warning', state.params.positive_prompt, 'btn-positive-cjk-polish');
 }
 
 function updateActiveModelLabel() {
@@ -380,6 +418,8 @@ function updateHardwareUI(hw, job, srv) {
     if (srv.paths) {
       setText('sys-dit-dir', srv.paths.dit_dir || '--');
       setText('sys-lora-dir', srv.paths.lora_dir || '--');
+      setText('sys-edit-lora-dir', srv.paths.edit_lora_dir || '--');
+      setText('sys-default-edit-lora', srv.paths.default_edit_lora_path || '自动选择');
       setText('sys-output-dir', srv.paths.output_dir || '--');
     }
     if (srv.ai_polish) {
@@ -414,6 +454,7 @@ function populateModelSelects(data) {
   state.params.vae_model = fill('sel-vae', data.vaes, state.params.vae_model, data.defaults?.vae_id);
 
   updateActiveModelLabel();
+  syncEditModels();
   if (data.ai_polish) {
     syncAiPolishUI(data.ai_polish);
   }
@@ -713,6 +754,12 @@ function bindEvents() {
   });
 
   document.getElementById('btn-inspector-toggle').addEventListener('click', () => {
+    if (state.view === 'edit') {
+      state.editInspectorOpen = !state.editInspectorOpen;
+      renderEditInspectorVisibility();
+      syncInspectorToggleUI();
+      return;
+    }
     if (state.view === 'design' && isDesignEditorActive()) {
       handleDesignInspectorToggle();
       return;
@@ -723,6 +770,17 @@ function bindEvents() {
     setTimeout(() => {
       if (activeStageDims) layoutMediaFrame(activeStageDims.width, activeStageDims.height);
     }, 260);
+  });
+
+  document.getElementById('btn-edit-current')?.addEventListener('click', () => {
+    if (!state.currentResult.imageUrl) return;
+    sendImageToEdit({
+      imageUrl: state.currentResult.imageUrl,
+      galleryId: state.currentResult.filename || '',
+      name: state.currentResult.filename || 'studio_output.png',
+      width: state.currentResult.width || 1024,
+      height: state.currentResult.height || 1024,
+    });
   });
 
   // Apple iOS 26 Settings Window
@@ -865,7 +923,35 @@ function bindEvents() {
   document.getElementById('chk-live-preview').addEventListener('change', (e) => { state.params.live_preview = e.target.checked; });
 
   // Prompts & Dual CFG
-  document.getElementById('txt-positive').addEventListener('input', (e) => { state.params.positive_prompt = e.target.value; });
+  document.getElementById('txt-positive').addEventListener('input', (e) => {
+    state.params.positive_prompt = e.target.value;
+    updatePromptCjkWarning('positive-cjk-warning', e.target.value, 'btn-positive-cjk-polish');
+  });
+  const positiveCjkPolishBtn = document.getElementById('btn-positive-cjk-polish');
+  if (positiveCjkPolishBtn) {
+    positiveCjkPolishBtn.addEventListener('click', async () => {
+      if (!state.aiPolish.enabled) return;
+      const rawText = state.params.positive_prompt.trim();
+      if (!rawText) return;
+      positiveCjkPolishBtn.disabled = true;
+      positiveCjkPolishBtn.textContent = '润色中...';
+      try {
+        const res = await polishPrompt({ prompt: rawText, field_type: 'positive' });
+        const polished = res.polished_prompt || '';
+        if (!polished) throw new Error('模型未返回有效润色文本');
+        state.params.positive_prompt = polished;
+        document.getElementById('txt-positive').value = polished;
+        updatePromptCjkWarning('positive-cjk-warning', polished, 'btn-positive-cjk-polish');
+        const sec = ((res.elapsed_ms || 0) / 1000).toFixed(1);
+        showToast(`AI 润色完成 (${sec}s)`);
+      } catch (err) {
+        showToast(`AI 润色失败: ${err.message || '未知错误'}`, 4200);
+      } finally {
+        positiveCjkPolishBtn.disabled = false;
+        positiveCjkPolishBtn.textContent = '一键 AI 润色为英文';
+      }
+    });
+  }
   document.getElementById('txt-quality').addEventListener('input', (e) => { state.params.quality_prompt = e.target.value; });
   document.getElementById('txt-negative').addEventListener('input', (e) => { state.params.negative_prompt = e.target.value; });
   document.getElementById('chk-dual-cfg').addEventListener('change', (e) => {
@@ -890,6 +976,12 @@ function bindEvents() {
 
   const updatePromptModalCount = (val) => {
     promptModalCount.textContent = `${val.length} 字`;
+    const pt = activePromptTarget?.promptType || 'positive';
+    if (pt === 'positive' || pt === 'design_summary' || pt === 'region_caption') {
+      updatePromptCjkWarning('prompt-modal-cjk-warning', val);
+    } else {
+      document.getElementById('prompt-modal-cjk-warning')?.classList.add('is-hidden');
+    }
   };
 
   const syncPromptFromModal = (val) => {
@@ -1027,6 +1119,7 @@ function bindEvents() {
     chip.addEventListener('click', () => {
       state.params.positive_prompt = chip.dataset.prompt || '';
       document.getElementById('txt-positive').value = state.params.positive_prompt;
+      updatePromptCjkWarning('positive-cjk-warning', state.params.positive_prompt, 'btn-positive-cjk-polish');
       document.getElementById('txt-positive').focus();
     });
   });
@@ -1074,20 +1167,23 @@ function bindEvents() {
   bindSliderPair('rng-cfg-desc', 'num-cfg-desc', (v) => { state.params.cfg_desc = v; updateDualCfgUI(); });
   bindSliderPair('rng-cfg-qual', 'num-cfg-qual', (v) => { state.params.cfg_qual = v; updateDualCfgUI(); });
 
-  document.querySelectorAll('#skip-layer-chips .skip-chip').forEach((chip) => {
-    chip.addEventListener('click', () => {
-      const layer = Number(chip.dataset.layer);
-      const set = new Set(state.params.skip_layers);
-      if (set.has(layer)) set.delete(layer);
-      else set.add(layer);
-      state.params.skip_layers = [...set].sort((a, b) => a - b);
-      updateSkipLayersUI();
+  for (const [prefix, params] of [['', state.params], ['edit-', state.edit.params]]) {
+    document.querySelectorAll(`#${prefix}skip-layer-chips .skip-chip`).forEach((chip) => {
+      chip.addEventListener('click', () => {
+        const layer = Number(chip.dataset.layer);
+        const set = new Set(params.skip_layers);
+        if (set.has(layer)) set.delete(layer);
+        else set.add(layer);
+        params.skip_layers = [...set].sort((a, b) => a - b);
+        updateSkipLayersUI(params, prefix);
+      });
     });
-  });
-  document.getElementById('btn-skip-clear').addEventListener('click', () => {
-    state.params.skip_layers = [];
-    updateSkipLayersUI();
-  });
+    document.getElementById(`btn-${prefix}skip-clear`).addEventListener('click', () => {
+      params.skip_layers = [];
+      updateSkipLayersUI(params, prefix);
+    });
+    updateSkipLayersUI(params, prefix);
+  }
 
   document.getElementById('sel-sampler').addEventListener('change', (e) => {
     state.params.sampler = e.target.value;
@@ -1244,12 +1340,24 @@ async function boot() {
   syncInspectorToggleUI();
   requestAnimationFrame(updateSegThumb);
 
+  initEditStudio({
+    switchView,
+    showToast,
+    syncInspectorToggleUI,
+    refreshGallery: () => {
+      if (state.view === 'gallery') {
+        loadGalleryPage(state.gallery.page, handleOpenGalleryDetail);
+      }
+    },
+  });
+
   initDesignStudio({
     showToast,
     syncInspectorToggleUI,
     onImportToStudio: ({ compiledPrompt, width, height, designName }) => {
       state.params.positive_prompt = compiledPrompt;
       document.getElementById('txt-positive').value = compiledPrompt;
+      updatePromptCjkWarning('positive-cjk-warning', compiledPrompt, 'btn-positive-cjk-polish');
       syncRatioAndMPFromWH(width, height);
       if (!state.inspectorOpen) {
         state.inspectorOpen = true;

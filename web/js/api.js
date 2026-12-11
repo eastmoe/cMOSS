@@ -152,11 +152,15 @@ export function subscribeJobEvents(jobId, handlers) {
   const bind = (name, fn) => {
     if (!fn) return;
     es.addEventListener(name, (ev) => {
+      // A native EventSource connection error has no server payload.
+      if (typeof ev.data !== 'string') return;
+      let data;
       try {
-        fn(JSON.parse(ev.data));
+        data = JSON.parse(ev.data);
       } catch {
-        // Ignore malformed frame
+        return;
       }
+      fn(data);
     });
   };
   bind('queued', handlers.onQueued);
@@ -174,9 +178,13 @@ export function subscribeJobEvents(jobId, handlers) {
     es.close();
     handlers.onError?.(data);
   });
-  es.onerror = () => {
-    if (es.readyState === EventSource.CLOSED) return;
-    // EventSource auto-reconnects unless server closed stream cleanly
+  es.onerror = (ev) => {
+    if (typeof ev.data === 'string') return;
+    if (es.readyState === EventSource.CLOSED) {
+      handlers.onError?.({ message: '无法连接任务进度' });
+    } else {
+      handlers.onReconnecting?.();
+    }
   };
   return es;
 }

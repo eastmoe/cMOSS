@@ -17,6 +17,8 @@ namespace cMOSS.Installer.Common
         public string VaeDir = "";
         public string DefaultVaePath = "";
         public string LoraDir = "";
+        public string EditLoraDir = "";
+        public string DefaultEditLoraPath = "";
 
         public bool KeepDitOnGpu = true;
         public bool RamUnique = false;
@@ -79,11 +81,16 @@ namespace cMOSS.Installer.Common
             sb.Append("# 【填目录路径】VAE 解码器 (FLUX.2) 所在文件夹（扫描其中的 .safetensors），示例: C:\\models\\vae\n");
             sb.AppendFormat("vae_dir = {0}\n", cfg.VaeDir ?? "");
             sb.Append("# 【填文件地址，可选】默认 VAE 模型文件的完整路径，或相对于 vae_dir 的文件名；留空则从 vae_dir 自动选择\n");
-            sb.Append("# 示例: C:\\models\\vae\\flux2-vae.safetensors\n");
+            sb.Append("# 示例: C:\\models\\vae\\flux2-vae_small.safetensors\n");
             sb.AppendFormat("default_vae_path = {0}\n", cfg.DefaultVaePath ?? "");
             sb.Append("# 【填目录路径，可选】LoRA 所在根目录（支持递归扫描子目录及同名 .png/.jpg/.webp 预览图；无需 LoRA 可留空）\n");
             sb.Append("# 示例: C:\\models\\loras\n");
-            sb.AppendFormat("lora_dir = {0}\n\n", cfg.LoraDir ?? "");
+            sb.AppendFormat("lora_dir = {0}\n", cfg.LoraDir ?? "");
+            sb.Append("# 【填目录路径，可选】图像编辑 / 参考 LoRA 专用目录（与风格 LoRA 隔离；无需编辑功能可留空）\n");
+            sb.Append("# 示例: C:\\models\\edit_loras\n");
+            sb.AppendFormat("edit_lora_dir = {0}\n", cfg.EditLoraDir ?? "");
+            sb.Append("# 【填文件地址，可选】默认图像编辑 LoRA 文件路径（或相对于 edit_lora_dir 的文件名）；留空则从 edit_lora_dir 自动选择\n");
+            sb.AppendFormat("default_edit_lora_path = {0}\n\n", cfg.DefaultEditLoraPath ?? "");
 
             sb.Append("[memory]\n");
             sb.Append("# 空闲时保留上次未应用 LoRA 的 DiT 权重，可在显存不足时自动释放（true / false）\n");
@@ -176,6 +183,8 @@ namespace cMOSS.Installer.Common
                     else if (key == "vae_dir") cfg.VaeDir = val;
                     else if (key == "default_vae_path") cfg.DefaultVaePath = val;
                     else if (key == "lora_dir") cfg.LoraDir = val;
+                    else if (key == "edit_lora_dir") cfg.EditLoraDir = val;
+                    else if (key == "default_edit_lora_path") cfg.DefaultEditLoraPath = val;
                 }
                 else if (section == "memory")
                 {
