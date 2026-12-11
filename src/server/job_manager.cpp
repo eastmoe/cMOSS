@@ -219,8 +219,9 @@ private:
 
 } // namespace
 
-JobManager::JobManager(GalleryStore& gallery, bool keep_dit_on_gpu, double vram_budget_gb, bool ram_unique)
-    : gallery_(gallery), pipeline_(keep_dit_on_gpu, ram_unique), vram_budget_gb_(vram_budget_gb) {
+JobManager::JobManager(GalleryStore& gallery, bool keep_dit_on_gpu, double vram_budget_gb, bool ram_unique,
+                       bool tea_cache)
+    : gallery_(gallery), pipeline_(keep_dit_on_gpu, ram_unique, tea_cache), vram_budget_gb_(vram_budget_gb) {
     worker_ = std::thread(&JobManager::worker_loop, this);
 }
 

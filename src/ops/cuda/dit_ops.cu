@@ -98,6 +98,37 @@ __global__ void gated_residual_add_f32_kernel(
     }
 }
 
+__global__ void tea_cache_l1_f32_kernel(
+    const float* __restrict__ current,
+    float* __restrict__ previous,
+    float* __restrict__ partials,
+    size_t n) {
+    __shared__ float diff_smem[32];
+    __shared__ float mag_smem[32];
+    float diff = 0.0f;
+    float mag = 0.0f;
+    for (size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+         i < n; i += static_cast<size_t>(gridDim.x) * blockDim.x) {
+        const float old = previous[i];
+        const float value = current[i];
+        diff += fabsf(value - old);
+        mag += fabsf(old);
+        previous[i] = value;
+    }
+    const float total_diff = block_reduce_sum(diff, diff_smem);
+    const float total_mag = block_reduce_sum(mag, mag_smem);
+    if (threadIdx.x == 0) {
+        partials[2 * blockIdx.x] = total_diff;
+        partials[2 * blockIdx.x + 1] = total_mag;
+    }
+}
+
+__global__ void tea_cache_residual_f32_kernel(
+    float* __restrict__ input, const float* __restrict__ output, size_t n) {
+    const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i < n) input[i] = output[i] - input[i];
+}
+
 __global__ void dit_situ_f32_kernel(
     const float* __restrict__ hidden,
     const float* __restrict__ gate,
@@ -393,6 +424,22 @@ Status modulated_rmsnorm_f32(
     if (rows <= 0 || cols <= 0) return Status::Ok();
     modulated_rmsnorm_f32_kernel<<<static_cast<unsigned int>(rows), 256, 0, stream>>>(
         x_f32, w_f16, shift_f32, scale_f32, y_f32, cols, eps, weight_dtype);
+    CMOSS_CHECK_CUDA(cudaGetLastError());
+    return Status::Ok();
+}
+
+Status dit_tea_cache_l1_f32(
+    const float* current, float* previous, float* partials, size_t n, cudaStream_t stream) {
+    tea_cache_l1_f32_kernel<<<kTeaCacheL1Blocks, 256, 0, stream>>>(current, previous, partials, n);
+    CMOSS_CHECK_CUDA(cudaGetLastError());
+    return Status::Ok();
+}
+
+Status dit_tea_cache_residual_f32(
+    float* input, const float* output, size_t n, cudaStream_t stream) {
+    constexpr int kThreads = 256;
+    const auto blocks = static_cast<unsigned int>((n + kThreads - 1) / kThreads);
+    tea_cache_residual_f32_kernel<<<blocks, kThreads, 0, stream>>>(input, output, n);
     CMOSS_CHECK_CUDA(cudaGetLastError());
     return Status::Ok();
 }

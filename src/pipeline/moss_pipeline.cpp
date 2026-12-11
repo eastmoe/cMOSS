@@ -447,7 +447,7 @@ Status MossPipeline::generate(
                     dit, conds, req.sampling, H_lat, W_lat, arena, latent_nchw, wrapped_step_cb,
                     nullptr, cancel_flag, [&]() {
                         return check_stage(PipelineStage::Sampling, "Flow Matching sampling");
-                    }));
+                    }, tea_cache_));
                 out.dit_peak_vram = resident_bytes() + arena.peak_used_bytes();
                 out.dit_graph_replays = dit.graph_replays();
                 return Status::Ok();

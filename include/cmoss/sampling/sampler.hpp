@@ -68,6 +68,7 @@ Status sample_flow_matching(
     StepCallback callback = nullptr,
     cudaStream_t stream = nullptr,
     const std::atomic<bool>* cancel_flag = nullptr,
-    const std::function<Status()>& on_sampling_start = {});
+    const std::function<Status()>& on_sampling_start = {},
+    bool tea_cache = true);
 
 } // namespace cmoss

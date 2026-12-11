@@ -98,9 +98,9 @@ using StageCallback = std::function<bool(PipelineStage stage, const std::string&
 
 class MossPipeline {
 public:
-    explicit MossPipeline(bool keep_dit_on_gpu = false, bool ram_unique = false)
+    explicit MossPipeline(bool keep_dit_on_gpu = false, bool ram_unique = false, bool tea_cache = true)
         : prompt_cache_(64, 512ULL * 1024 * 1024), keep_dit_on_gpu_(keep_dit_on_gpu),
-          ram_unique_(ram_unique) {}
+          ram_unique_(ram_unique), tea_cache_(tea_cache) {}
 
     Status generate(
         const GenerateRequest& req,
@@ -132,6 +132,7 @@ private:
     HostModelCache host_models_;
     bool keep_dit_on_gpu_;
     bool ram_unique_;
+    bool tea_cache_;
     std::unique_ptr<ResidentDiT> resident_dit_;
 };
 

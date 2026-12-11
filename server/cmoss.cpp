@@ -377,7 +377,8 @@ int main() {
     }
 
     cmoss::server::GalleryStore gallery(paths.output_dir);
-    cmoss::server::JobManager jobs(gallery, srv_cfg.keep_dit_on_gpu, srv_cfg.vram_budget_gb, srv_cfg.ram_unique);
+    cmoss::server::JobManager jobs(gallery, srv_cfg.keep_dit_on_gpu, srv_cfg.vram_budget_gb,
+                                  srv_cfg.ram_unique, srv_cfg.tea_cache);
     cmoss::server::EmbeddedAssets assets(paths.web_dir_override);
 
     cmoss::server::SystemControlCallbacks sys_ctrl;

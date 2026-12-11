@@ -58,6 +58,7 @@ namespace cMOSS.Installer.Setup
         public bool AutoStartOnBoot { get; set; }
         public bool KeepDitOnGpu { get; set; }
         public bool RamUnique { get; set; }
+        public bool TeaCache { get; set; }
         public double VramBudgetGb { get; set; }
 
         // Shortcuts
@@ -101,6 +102,7 @@ namespace cMOSS.Installer.Setup
             AutoStartOnBoot = false;
             KeepDitOnGpu = true;
             RamUnique = false;
+            TeaCache = true;
             VramBudgetGb = 0.0;
 
             CreateDesktopShortcut = true;
@@ -165,6 +167,7 @@ namespace cMOSS.Installer.Setup
                     AutoOpenBrowser = oldCfg.AutoOpen;
                     KeepDitOnGpu = oldCfg.KeepDitOnGpu;
                     RamUnique = oldCfg.RamUnique;
+                    TeaCache = oldCfg.TeaCache;
                     VramBudgetGb = oldCfg.VramBudgetGb;
                     ManualDitPath = !string.IsNullOrEmpty(oldCfg.DefaultDitPath) ? oldCfg.DefaultDitPath : oldCfg.DitDir;
                     ManualTePath = !string.IsNullOrEmpty(oldCfg.DefaultTePath) ? oldCfg.DefaultTePath : oldCfg.TeDir;
@@ -255,6 +258,7 @@ namespace cMOSS.Installer.Setup
                 AutoOpen = AutoOpenBrowser,
                 KeepDitOnGpu = KeepDitOnGpu,
                 RamUnique = RamUnique,
+                TeaCache = TeaCache,
                 VramBudgetGb = VramBudgetGb,
                 OutputDir = Path.Combine(InstallDir, "outputs"),
                 DitDir = defaultDitDir,

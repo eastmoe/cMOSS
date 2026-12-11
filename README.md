@@ -60,3 +60,9 @@ cMOSS 是一个专为 MOSS-Image 打造的本地文生图推理程序，内置�
 在现有 `config.ini` 的 `[memory]` 下添加 `ram_unique = true` 后重启。默认值为 `false`。开启后，服务端统一按需映射模型文件，关闭整份权重的进程 RAM 缓存，即使请求选择了完整 RAM 缓存。DiT 和 VAE 上传后关闭文件映射，文本编码期间按需读取词嵌入行。
 
 `keep_dit_on_gpu = true` 时仍可复用上一轮未应用 LoRA 的 DiT 显存权重。显存权重被释放后，下次需要时从模型文件重新加载，省去显存回拷和 RAM 中的整模分配。重载的速度取决于 Windows 文件缓存、SSD 和 PCIe。加载时仍会使用固定大小的传输缓冲，Windows 也可能保留可回收的文件缓存页。
+
+### TeaCache 采样加速
+
+安装器的「高级显存设置」默认勾选「启用 TeaCache 加速采样」。手动安装时可在 `config.ini` 的 `[memory]` 中设置 `tea_cache = false`，重启后生效。旧配置缺少这一项时默认开启。
+
+TeaCache 根据时间步调制后的输入变化复用 DiT 残差，采样器仍执行设定的全部步数。相同种子的图像细节可能随缓存设置而变化。显存工作区不足时，该次生成自动回退到完整计算。[TeaCache 论文](https://arxiv.org/html/2411.19108v2)

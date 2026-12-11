@@ -73,6 +73,16 @@ Status modulated_rmsnorm_f32(
     cudaStream_t stream,
     DType weight_dtype = DType::F16);
 
+inline constexpr int kTeaCacheL1Blocks = 128;
+
+// Emits interleaved partial L1 sums (difference, previous magnitude) and saves current.
+Status dit_tea_cache_l1_f32(
+    const float* current, float* previous, float* partials, size_t n, cudaStream_t stream);
+
+// Replaces the transformer input with the residual (output - input).
+Status dit_tea_cache_residual_f32(
+    float* input, const float* output, size_t n, cudaStream_t stream);
+
 Status gated_residual_add_f32(
     float* x_f32,
     const float* y_f32,

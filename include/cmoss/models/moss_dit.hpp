@@ -46,6 +46,18 @@ struct MossRefKvCache {
     bool valid() const { return ref_len > 0 && (!k_gpu.empty() || !k_host.empty()); }
 };
 
+// Sampling-local state for one conditioning branch. Both buffers are arena-owned.
+struct MossTeaCache {
+    float* previous_input = nullptr;
+    float* residual = nullptr;
+    int evaluations = 0;
+    int hits = 0;
+    bool valid = false;
+    int consecutive_hits = 0;
+    float accumulated_distance = 0.0f;
+    float distance_scale = 0.0f;
+};
+
 struct DiTOptions {
     DiTAttention attention = DiTAttention::FlashMma;
     bool cuda_graph = true;
@@ -120,7 +132,9 @@ public:
         cudaStream_t stream = nullptr,
         const MossRefKvCache* ref_kv = nullptr,
         const std::vector<ReferenceLatent>* ref_latents_no_kv = nullptr,
-        const std::atomic<bool>* cancel_flag = nullptr) const;
+        const std::atomic<bool>* cancel_flag = nullptr,
+        MossTeaCache* tea_cache = nullptr,
+        bool force_refresh = false) const;
 
     const MossDiTConfig& config() const { return cfg_; }
     bool is_fused_qkv() const { return fused_qkv_; }
@@ -205,6 +219,7 @@ private:
     struct GraphKey {
         int64_t height, width, text_len;
         size_t scratch_mark, persistent_mark;
+        bool tea_cache;
         std::vector<int> skip_layers;
         bool operator==(const GraphKey&) const = default;
     };

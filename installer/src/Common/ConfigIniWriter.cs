@@ -22,6 +22,7 @@ namespace cMOSS.Installer.Common
 
         public bool KeepDitOnGpu = true;
         public bool RamUnique = false;
+        public bool TeaCache = true;
         public double VramBudgetGb = 0.0;
 
         public string OutputDir = "outputs";
@@ -97,6 +98,8 @@ namespace cMOSS.Installer.Common
             sb.AppendFormat("keep_dit_on_gpu = {0}\n", cfg.KeepDitOnGpu ? "true" : "false");
             sb.Append("# 单份权重驻留（true / false），按需映射模型文件，关闭整份权重的 RAM 缓存\n");
             sb.AppendFormat("ram_unique = {0}\n", cfg.RamUnique ? "true" : "false");
+            sb.Append("# 使用 TeaCache 复用相邻采样步的 DiT 残差，减少重复计算（true / false）\n");
+            sb.AppendFormat("tea_cache = {0}\n", cfg.TeaCache ? "true" : "false");
             sb.Append("# 本进程推理显存预算（GiB），0 = 自动（最多 24 GiB）\n");
             sb.AppendFormat("vram_budget_gb = {0}\n\n", cfg.VramBudgetGb.ToString(System.Globalization.CultureInfo.InvariantCulture));
 
@@ -194,6 +197,11 @@ namespace cMOSS.Installer.Common
                     {
                         string enabled = val.ToLowerInvariant();
                         cfg.RamUnique = enabled == "true" || enabled == "1" || enabled == "yes" || enabled == "on";
+                    }
+                    else if (key == "tea_cache")
+                    {
+                        string enabled = val.ToLowerInvariant();
+                        cfg.TeaCache = enabled == "true" || enabled == "1" || enabled == "yes" || enabled == "on";
                     }
                     else if (key == "vram_budget_gb")
                     {

@@ -15,6 +15,7 @@ struct ServerConfig {
     bool auto_open = true;
     bool keep_dit_on_gpu = true;
     bool ram_unique = false;
+    bool tea_cache = true;
     double vram_budget_gb = 0.0;
     ServerPathsConfig paths;
     AiPolishConfig ai_polish;

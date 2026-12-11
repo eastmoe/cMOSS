@@ -114,6 +114,10 @@ namespace cMOSS.Installer.Setup
                 {
                     throw new InvalidOperationException("Expected default ram_unique=false in generated config.ini");
                 }
+                if (!File.ReadAllText(iniPath).Contains("tea_cache = true") || !parsedCfg.TeaCache)
+                {
+                    throw new InvalidOperationException("Expected default tea_cache=true in generated config.ini");
+                }
                 if (parsedCfg.AiPolishEnabled)
                 {
                     throw new InvalidOperationException("Expected default ai_polish.enabled=false in generated config.ini");
@@ -215,6 +219,7 @@ namespace cMOSS.Installer.Setup
                 customCfg.Port = 9999;
                 customCfg.LoraDir = @"C:\custom\loras";
                 customCfg.RamUnique = true;
+                customCfg.TeaCache = false;
                 ConfigIniWriter.Write(iniPath, customCfg);
 
                 SetupState upgradeState = new SetupState();
@@ -224,7 +229,8 @@ namespace cMOSS.Installer.Setup
                 PayloadInstaller.InstallCore(upgradeState, false, CancellationToken.None, null, null);
 
                 CmossConfig afterUpgrade = ConfigIniWriter.ReadIfExists(iniPath);
-                if (afterUpgrade.Port != 9999 || afterUpgrade.LoraDir != @"C:\custom\loras" || !afterUpgrade.RamUnique)
+                if (afterUpgrade.Port != 9999 || afterUpgrade.LoraDir != @"C:\custom\loras" ||
+                    !afterUpgrade.RamUnique || afterUpgrade.TeaCache)
                 {
                     throw new InvalidOperationException("UpgradePreserveConfig overwrote custom config.ini!");
                 }

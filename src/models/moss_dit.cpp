@@ -6,8 +6,10 @@
 #include "cmoss/ops/vae_ops.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstring>
+#include <limits>
 #include <optional>
 #include <unordered_set>
 
@@ -17,6 +19,20 @@ namespace {
 
 constexpr int64_t kMaxLinearChunk = 8192;
 constexpr int kLayersPerCancelCheckpoint = 4;
+constexpr float kTeaCacheThreshold = 0.10f;
+constexpr int kTeaCacheMaxConsecutiveHits = 2;
+
+using TeaCacheL1Partials = std::array<float, 2 * cuda_ops::kTeaCacheL1Blocks>;
+
+float tea_cache_relative_l1(const TeaCacheL1Partials& partials) {
+    float diff = 0.0f;
+    float mag = 0.0f;
+    for (size_t i = 0; i < partials.size(); i += 2) {
+        diff += partials[i];
+        mag += partials[i + 1];
+    }
+    return mag > 1e-12f ? diff / mag : std::numeric_limits<float>::infinity();
+}
 
 Status check_dit_cancel(const std::atomic<bool>* cancel_flag) {
     if (cancel_flag && cancel_flag->load(std::memory_order_relaxed)) {
@@ -979,8 +995,11 @@ Status MossDiT::forward(
     cudaStream_t stream,
     const MossRefKvCache* ref_kv,
     const std::vector<ReferenceLatent>* ref_latents_no_kv,
-    const std::atomic<bool>* cancel_flag) const {
+    const std::atomic<bool>* cancel_flag,
+    MossTeaCache* tea_cache,
+    bool force_refresh) const {
     ScopedNvtxRange range("DiT forward");
+    if (io_on_device) tea_cache = nullptr;
     CMOSS_RETURN_IF_ERROR(check_dit_cancel(cancel_flag));
     if (blocks_.empty()) {
         return Status::Error(ErrorCode::InternalError, "MossDiT is not loaded");
@@ -1014,6 +1033,7 @@ Status MossDiT::forward(
     const int64_t C = cfg_.latent_channels; // 128
 
     std::unordered_set<int> skip_set(skip_layers.begin(), skip_layers.end());
+    const size_t image_elements = static_cast<size_t>(img_len * D);
 
     const auto scratch_mark = arena.scratch_mark();
     VramArena::ScopedScratch arena_scope(arena);
@@ -1077,6 +1097,12 @@ Status MossDiT::forward(
     auto lat_nchw_r = alloc_f32(static_cast<size_t>(C * max_img_pixels)); if (!lat_nchw_r.ok()) return lat_nchw_r.status();
     auto lat_nhwc_r = alloc_f32(static_cast<size_t>(max_img_pixels * C)); if (!lat_nhwc_r.ok()) return lat_nhwc_r.status();
     auto ctx_dev_r = alloc_f32(static_cast<size_t>(text_len * cfg_.text_dim)); if (!ctx_dev_r.ok()) return ctx_dev_r.status();
+    float* residual_work = nullptr;
+    if (tea_cache) {
+        auto r = alloc_f32(image_elements);
+        if (!r.ok()) return r.status();
+        residual_work = r.value();
+    }
     void* flash_packed = nullptr;
     float* flash_maxima = nullptr;
     if (flash_attention_ && S >= 512) {
@@ -1168,7 +1194,7 @@ Status MossDiT::forward(
     bool warm = false;
     if (graph_eligible) {
         stream = graph_stream_;
-        GraphKey key{H_lat, W_lat, text_len, scratch_mark, arena.persistent_mark(), skip_layers};
+        GraphKey key{H_lat, W_lat, text_len, scratch_mark, arena.persistent_mark(), tea_cache != nullptr, skip_layers};
         std::sort(key.skip_layers.begin(), key.skip_layers.end());
         auto found = std::find_if(graphs_.begin(), graphs_.end(), [&](const GraphEntry& entry) { return entry.key == key; });
         if (found == graphs_.end()) {
@@ -1225,8 +1251,7 @@ Status MossDiT::forward(
         ctx_dev = ctx_dev_r.value();
     }
 
-    auto enqueue_model = [&]() -> Status {
-        if (rope) CMOSS_RETURN_IF_ERROR(cuda_ops::dit_build_rope_4d_f32(pos_ids, rope, S, cfg_.rope_theta, stream));
+    auto enqueue_time = [&]() -> Status {
         // Time embedding & shared modulations
         CMOSS_RETURN_IF_ERROR(run_linear(time_in_, t_emb, vec, 1, sc, stream));
         CMOSS_RETURN_IF_ERROR(cuda_ops::silu_inplace_f32(vec, static_cast<size_t>(D), stream));
@@ -1240,15 +1265,22 @@ Status MossDiT::forward(
             CMOSS_RETURN_IF_ERROR(run_linear(time_out_, vec, y, 1, sc, stream));
             CMOSS_RETURN_IF_ERROR(run_linear(shared_mod_, y, mod_t0, 1, sc, stream));
         }
+        return Status::Ok();
+    };
 
+    auto enqueue_image = [&]() -> Status {
+        CMOSS_RETURN_IF_ERROR(cuda_ops::nchw_to_nhwc_f32(lat_nchw_dev, lat_nhwc_r.value(), C, H_lat, W_lat, stream));
+        return run_linear(video_embedder_, lat_nhwc_r.value(), x, img_len, sc, stream);
+    };
+
+    auto enqueue_transformer = [&]() -> Status {
+        if (rope) CMOSS_RETURN_IF_ERROR(cuda_ops::dit_build_rope_4d_f32(pos_ids, rope, S, cfg_.rope_theta, stream));
         const float* shift1 = mod + 0 * D;
         const float* scale1 = mod + 1 * D;
         const float* gate1  = mod + 2 * D;
         const float* shift2 = mod + 3 * D;
         const float* scale2 = mod + 4 * D;
         const float* gate2  = mod + 5 * D;
-        const float* head_shift = head_mod + 0 * D;
-        const float* head_scale = head_mod + 1 * D;
 
         // TextEmbedder: writes into x[img_len .. S_main - 1]
         float* txt = x + img_len * D;
@@ -1277,9 +1309,7 @@ Status MossDiT::forward(
             CMOSS_RETURN_IF_ERROR(cuda_ops::add_scaled_f32(txt, y, 1.0f, static_cast<size_t>(text_len * D), stream));
         }
 
-        // VideoEmbedder: writes into x[0 .. img_len - 1]
-        CMOSS_RETURN_IF_ERROR(cuda_ops::nchw_to_nhwc_f32(lat_nchw_dev, lat_nhwc_r.value(), C, H_lat, W_lat, stream));
-        CMOSS_RETURN_IF_ERROR(run_linear(video_embedder_, lat_nhwc_r.value(), x, img_len, sc, stream));
+        if (!tea_cache) CMOSS_RETURN_IF_ERROR(enqueue_image());
 
         // Optional non-KV reference latents: write into x[S_main .. S - 1]
         if (has_ref_no_kv) {
@@ -1430,9 +1460,12 @@ Status MossDiT::forward(
             }
         }
 
-        // Output Head (image tokens only)
+        return Status::Ok();
+    };
+
+    auto enqueue_head = [&]() -> Status {
         CMOSS_RETURN_IF_ERROR(cuda_ops::modulated_rmsnorm_f32(
-            x, final_norm_video_.data, head_shift, head_scale, y, img_len, D,
+            x, final_norm_video_.data, head_mod, head_mod + D, y, img_len, D,
             cfg_.rms_norm_eps, stream, final_norm_video_.dtype));
         CMOSS_RETURN_IF_ERROR(run_linear(final_linear_video_, y, lat_nhwc_r.value(), img_len, sc, stream));
 
@@ -1440,33 +1473,103 @@ Status MossDiT::forward(
             lat_nhwc_r.value(), io_on_device ? out_velocity_nchw : lat_nchw_r.value(), C, H_lat, W_lat, stream);
     };
 
-    const bool replay = graph && graph->exec;
-    if (graph && !graph->exec && !warm && !graph->capture_failed) {
-        ScopedNvtxRange capture_range("DiT graph capture");
-        cudaError_t error = cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal);
-        Status enqueue_status;
-        if (error == cudaSuccess) {
-            enqueue_status = enqueue_model();
-            cudaGraph_t captured = nullptr;
-            error = cudaStreamEndCapture(stream, &captured);
-            if (error == cudaSuccess && enqueue_status.ok()) {
-                error = cudaGraphInstantiate(&graph->exec, captured, 0);
-            }
-            if (captured) (void)cudaGraphDestroy(captured);
+    // The cached path captures the expensive transformer alone. The current
+    // modulation, image projection and output head still run on every step.
+    auto enqueue_model = [&]() -> Status {
+        if (!tea_cache) CMOSS_RETURN_IF_ERROR(enqueue_time());
+        CMOSS_RETURN_IF_ERROR(enqueue_transformer());
+        return tea_cache ? Status::Ok() : enqueue_head();
+    };
+
+    bool reuse = false;
+    bool measure_residual = false;
+    float input_distance = 0.0f;
+    TeaCacheL1Partials partials;
+    if (tea_cache) {
+        CMOSS_RETURN_IF_ERROR(enqueue_time());
+        CMOSS_RETURN_IF_ERROR(enqueue_image());
+        size_t layer = 0;
+        while (layer + 1 < blocks_.size() && skip_set.count(static_cast<int>(layer))) ++layer;
+        const auto& norm = blocks_[layer].norm1;
+        CMOSS_RETURN_IF_ERROR(cuda_ops::modulated_rmsnorm_f32(
+            x, norm.data, mod, mod + D, y, img_len, D, cfg_.rms_norm_eps, stream, norm.dtype));
+
+        ++tea_cache->evaluations;
+        const size_t bytes = image_elements * sizeof(float);
+        if (tea_cache->valid) {
+            CMOSS_RETURN_IF_ERROR(cuda_ops::dit_tea_cache_l1_f32(y, tea_cache->previous_input, q, image_elements, stream));
+            CMOSS_CHECK_CUDA(cudaMemcpyAsync(partials.data(), q, sizeof(partials), cudaMemcpyDeviceToHost, stream));
+            CMOSS_RETURN_IF_ERROR(wait_for_dit_checkpoint(cancel_flag, stream));
+            input_distance = tea_cache_relative_l1(partials);
+            const float scale = std::max(0.1f, tea_cache->distance_scale);
+            tea_cache->accumulated_distance += input_distance * scale;
+            reuse = !force_refresh && tea_cache->distance_scale > 0.0f &&
+                tea_cache->accumulated_distance < kTeaCacheThreshold &&
+                tea_cache->consecutive_hits < kTeaCacheMaxConsecutiveHits;
+            measure_residual = !reuse && tea_cache->consecutive_hits == 0 &&
+                std::isfinite(input_distance) && input_distance > 1e-6f;
+        } else {
+            CMOSS_CHECK_CUDA(cudaMemcpyAsync(tea_cache->previous_input, y, bytes, cudaMemcpyDeviceToDevice, stream));
         }
-        if (!graph->exec) {
-            graph->capture_failed = true;
-            (void)cudaGetLastError();
-            CMOSS_LOG_WARN("DiT GPU graph capture fell back to eager: ",
-                enqueue_status.ok() ? cudaGetErrorString(error) : enqueue_status.to_string());
+
+        if (reuse) {
+            ++tea_cache->hits;
+            ++tea_cache->consecutive_hits;
+            CMOSS_RETURN_IF_ERROR(cuda_ops::add_scaled_f32(x, tea_cache->residual, 1.0f, image_elements, stream));
+        } else {
+            tea_cache->accumulated_distance = 0.0f;
+            tea_cache->consecutive_hits = 0;
+            CMOSS_CHECK_CUDA(cudaMemcpyAsync(residual_work, x, bytes, cudaMemcpyDeviceToDevice, stream));
         }
     }
-    if (graph && graph->exec) {
-        ScopedNvtxRange launch_range("DiT graph launch");
-        CMOSS_CHECK_CUDA(cudaGraphLaunch(graph->exec, stream));
-        if (replay) ++graph_replays_;
-    } else {
-        CMOSS_RETURN_IF_ERROR(enqueue_model());
+
+    auto run_model = [&]() -> Status {
+        const bool replay = graph && graph->exec;
+        if (graph && !graph->exec && !warm && !graph->capture_failed) {
+            ScopedNvtxRange capture_range("DiT graph capture");
+            cudaError_t error = cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal);
+            Status enqueue_status;
+            if (error == cudaSuccess) {
+                enqueue_status = enqueue_model();
+                cudaGraph_t captured = nullptr;
+                error = cudaStreamEndCapture(stream, &captured);
+                if (error == cudaSuccess && enqueue_status.ok()) {
+                    error = cudaGraphInstantiate(&graph->exec, captured, 0);
+                }
+                if (captured) (void)cudaGraphDestroy(captured);
+            }
+            if (!graph->exec) {
+                graph->capture_failed = true;
+                (void)cudaGetLastError();
+                CMOSS_LOG_WARN("DiT GPU graph capture fell back to eager: ",
+                    enqueue_status.ok() ? cudaGetErrorString(error) : enqueue_status.to_string());
+            }
+        }
+        if (graph && graph->exec) {
+            ScopedNvtxRange launch_range("DiT graph launch");
+            CMOSS_CHECK_CUDA(cudaGraphLaunch(graph->exec, stream));
+            if (replay) ++graph_replays_;
+        } else {
+            CMOSS_RETURN_IF_ERROR(enqueue_model());
+        }
+        return Status::Ok();
+    };
+
+    if (!reuse) CMOSS_RETURN_IF_ERROR(run_model());
+    if (tea_cache) {
+        if (!reuse) {
+            CMOSS_RETURN_IF_ERROR(cuda_ops::dit_tea_cache_residual_f32(residual_work, x, image_elements, stream));
+            if (measure_residual) {
+                CMOSS_RETURN_IF_ERROR(cuda_ops::dit_tea_cache_l1_f32(
+                    residual_work, tea_cache->residual, q, image_elements, stream));
+                CMOSS_CHECK_CUDA(cudaMemcpyAsync(partials.data(), q, sizeof(partials), cudaMemcpyDeviceToHost, stream));
+            } else {
+                CMOSS_CHECK_CUDA(cudaMemcpyAsync(tea_cache->residual, residual_work, image_elements * sizeof(float),
+                                                cudaMemcpyDeviceToDevice, stream));
+            }
+            tea_cache->valid = true;
+        }
+        CMOSS_RETURN_IF_ERROR(enqueue_head());
     }
     if (!io_on_device) {
         CMOSS_CHECK_CUDA(cudaMemcpyAsync(
@@ -1475,6 +1578,17 @@ Status MossDiT::forward(
             cudaMemcpyDeviceToHost, stream));
         CMOSS_CHECK_CUDA(cudaStreamSynchronize(stream));
         CMOSS_RETURN_IF_ERROR(check_dit_cancel(cancel_flag));
+    }
+
+    if (measure_residual) {
+        // Fit a zero-intercept linear rescaling from consecutive full evaluations.
+        // Update online so the fit follows the model, LoRA and conditioning branch.
+        const float ratio = tea_cache_relative_l1(partials) / input_distance;
+        if (std::isfinite(ratio)) {
+            const float scale = std::clamp(ratio, 0.1f, 8.0f);
+            tea_cache->distance_scale = tea_cache->distance_scale > 0.0f
+                ? 0.75f * tea_cache->distance_scale + 0.25f * scale : scale;
+        }
     }
 
     return Status::Ok();

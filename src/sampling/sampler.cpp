@@ -1,4 +1,5 @@
 #include "cmoss/sampling/sampler.hpp"
+#include "cmoss/core/logger.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -33,6 +34,11 @@ struct ResolvedRefCaches {
     const std::vector<ReferenceLatent>* no_kv_refs = nullptr;
 };
 
+struct TeaCaches {
+    MossTeaCache pos, qual, neg;
+    bool neg_uses_slg = false;
+};
+
 Status predict_denoised(
     const MossDiT& dit,
     const ConditioningSet& conds,
@@ -46,7 +52,9 @@ Status predict_denoised(
     VramArena& arena,
     std::vector<float>& out_denoised,
     cudaStream_t stream,
-    const std::atomic<bool>* cancel_flag) {
+    const std::atomic<bool>* cancel_flag,
+    TeaCaches* tea,
+    bool force_refresh) {
     const size_t n = x_nchw.size();
     const float sigma_start = sched.percent_to_sigma(cfg.slg_start_percent);
     const float sigma_end = sched.percent_to_sigma(cfg.slg_end_percent);
@@ -57,10 +65,17 @@ Status predict_denoised(
         return Status::Error(ErrorCode::InvalidArgument, "Positive conditioning is required");
     }
 
+    if (tea && tea->neg_uses_slg != use_slg) {
+        tea->neg.valid = false;
+        tea->neg.distance_scale = 0.0f;
+        tea->neg_uses_slg = use_slg;
+    }
+
     std::vector<float> v_pos(n, 0.0f);
     CMOSS_RETURN_IF_ERROR(dit.forward(
         x_nchw.data(), H_lat, W_lat, sigma, conds.pos, conds.pos_len,
-        empty_skip, arena, v_pos.data(), false, stream, ref_caches.pos_kv, ref_caches.no_kv_refs, cancel_flag));
+        empty_skip, arena, v_pos.data(), false, stream, ref_caches.pos_kv, ref_caches.no_kv_refs,
+        cancel_flag, tea ? &tea->pos : nullptr, force_refresh));
 
     std::vector<float> v_out(n, 0.0f);
 
@@ -73,7 +88,7 @@ Status predict_denoised(
             CMOSS_RETURN_IF_ERROR(dit.forward(
                 x_nchw.data(), H_lat, W_lat, sigma, conds.neg, conds.neg_len,
                 use_slg ? cfg.skip_layers : empty_skip, arena, v_neg.data(), false, stream,
-                ref_caches.neg_kv, ref_caches.no_kv_refs, cancel_flag));
+                ref_caches.neg_kv, ref_caches.no_kv_refs, cancel_flag, tea ? &tea->neg : nullptr, force_refresh));
             for (size_t i = 0; i < n; ++i) {
                 v_out[i] = v_neg[i] + cfg.cfg_desc * (v_pos[i] - v_neg[i]);
             }
@@ -89,7 +104,8 @@ Status predict_denoised(
             std::vector<float> v_qual(n, 0.0f);
             CMOSS_RETURN_IF_ERROR(dit.forward(
                 x_nchw.data(), H_lat, W_lat, sigma, conds.qual, conds.qual_len,
-                empty_skip, arena, v_qual.data(), false, stream, ref_caches.qual_kv, ref_caches.no_kv_refs, cancel_flag));
+                empty_skip, arena, v_qual.data(), false, stream, ref_caches.qual_kv, ref_caches.no_kv_refs,
+                cancel_flag, tea ? &tea->qual : nullptr, force_refresh));
 
             if (prune_neg || !conds.neg || conds.neg_len <= 0) {
                 for (size_t i = 0; i < n; ++i) {
@@ -100,7 +116,7 @@ Status predict_denoised(
                 CMOSS_RETURN_IF_ERROR(dit.forward(
                     x_nchw.data(), H_lat, W_lat, sigma, conds.neg, conds.neg_len,
                     use_slg ? cfg.skip_layers : empty_skip, arena, v_neg.data(), false, stream,
-                    ref_caches.neg_kv, ref_caches.no_kv_refs, cancel_flag));
+                    ref_caches.neg_kv, ref_caches.no_kv_refs, cancel_flag, tea ? &tea->neg : nullptr, force_refresh));
 
                 if (cfg.dual_cfg_style == DualCfgStyle::Nested) {
                     for (size_t i = 0; i < n; ++i) {
@@ -137,7 +153,8 @@ Status sample_flow_matching(
     StepCallback callback,
     cudaStream_t stream,
     const std::atomic<bool>* cancel_flag,
-    const std::function<Status()>& on_sampling_start) {
+    const std::function<Status()>& on_sampling_start,
+    bool tea_cache) {
     const FlowMatchSchedule sched(5.0f, 1.0f, 1000);
     std::vector<float> sigmas = sched.generate_sigmas(cfg.scheduler, cfg.steps);
     if (sigmas.size() < 2) {
@@ -195,13 +212,63 @@ Status sample_flow_matching(
     fill_gaussian(rng, x);
 
     const int n_steps = static_cast<int>(sigmas.size()) - 1;
+    constexpr int kWarmupSteps = 3;
+    constexpr int kFinalSteps = 3;
+    const auto cache_mark = arena.persistent_mark();
+    TeaCaches caches;
+    TeaCaches* tea = nullptr;
+    if (tea_cache && n_steps > kWarmupSteps + kFinalSteps) {
+        const bool has_qual = cfg.use_dual_cfg && conds.qual && conds.qual_len > 0;
+        const bool has_neg = conds.neg && conds.neg_len > 0;
+        const size_t elements = static_cast<size_t>(dit.config().dim * H_lat * W_lat);
+        const size_t branches = 1 + static_cast<size_t>(has_qual) + static_cast<size_t>(has_neg);
+        auto storage = arena.allocate_persistent(2 * branches * elements * sizeof(float));
+        if (storage.ok()) {
+            float* next = static_cast<float*>(storage.value());
+            auto bind = [&](MossTeaCache& cache) {
+                cache.previous_input = next;
+                cache.residual = next + elements;
+                next += 2 * elements;
+            };
+            bind(caches.pos);
+            if (has_qual) bind(caches.qual);
+            if (has_neg) bind(caches.neg);
+            tea = &caches;
+        } else if (storage.status().code() != ErrorCode::OutOfMemory) {
+            return storage.status();
+        } else {
+            CMOSS_LOG_INFO("TeaCache disabled for this generation: insufficient workspace");
+        }
+    }
+
     std::vector<float> denoised(n);
     if (on_sampling_start) {
         CMOSS_RETURN_IF_ERROR(on_sampling_start());
     }
-    auto predict = [&](float sigma) {
-        return predict_denoised(dit, conds, ref_caches, cfg, sched, x, H_lat, W_lat,
-                                sigma, arena, denoised, stream, cancel_flag);
+    auto predict = [&](int step, float sigma) {
+        const bool force_refresh = step < kWarmupSteps || step >= n_steps - kFinalSteps;
+        auto evaluate = [&]() {
+            return predict_denoised(dit, conds, ref_caches, cfg, sched, x, H_lat, W_lat,
+                                    sigma, arena, denoised, stream, cancel_flag, tea, force_refresh);
+        };
+        auto status = evaluate();
+        if (tea && status.code() == ErrorCode::OutOfMemory) {
+            // The latent and sampler state only advance after all branches succeed.
+            arena.reset_persistent(cache_mark);
+            tea = nullptr;
+            CMOSS_LOG_INFO("TeaCache disabled for this generation: insufficient DiT workspace");
+            status = evaluate();
+        }
+        return status;
+    };
+    auto finish = [&]() {
+        if (tea) {
+            CMOSS_LOG_INFO("TeaCache: reused ", caches.pos.hits + caches.qual.hits + caches.neg.hits,
+                           "/", caches.pos.evaluations + caches.qual.evaluations + caches.neg.evaluations,
+                           " DiT evaluations");
+        }
+        out_latent_nchw = std::move(x);
+        return Status::Ok();
     };
 
     if (cfg.sampler == SamplerType::Euler) {
@@ -216,7 +283,7 @@ Status sample_flow_matching(
                 for (size_t k = 0; k < n; ++k) x[k] += noise_buf[k] * noise_amp;
             }
 
-            CMOSS_RETURN_IF_ERROR(predict(sigma_hat));
+            CMOSS_RETURN_IF_ERROR(predict(i, sigma_hat));
             if (callback && !callback(i, n_steps, sigmas[static_cast<size_t>(i)], denoised)) {
                 return Status::Error(ErrorCode::Cancelled, "Sampling cancelled");
             }
@@ -228,8 +295,7 @@ Status sample_flow_matching(
                 x[k] += d * dt;
             }
         }
-        out_latent_nchw = std::move(x);
-        return Status::Ok();
+        return finish();
     }
 
     if (cfg.sampler == SamplerType::Lcm) {
@@ -237,7 +303,7 @@ Status sample_flow_matching(
         for (int i = 0; i < n_steps; ++i) {
             const float s_cur = sigmas[static_cast<size_t>(i)];
             const float s_next = sigmas[static_cast<size_t>(i + 1)];
-            CMOSS_RETURN_IF_ERROR(predict(s_cur));
+            CMOSS_RETURN_IF_ERROR(predict(i, s_cur));
             if (callback && !callback(i, n_steps, s_cur, denoised)) {
                 return Status::Error(ErrorCode::Cancelled, "Sampling cancelled");
             }
@@ -249,8 +315,7 @@ Status sample_flow_matching(
                 }
             }
         }
-        out_latent_nchw = std::move(x);
-        return Status::Ok();
+        return finish();
     }
 
     // ER-SDE (VP ER-SDE-Solver-3)
@@ -271,7 +336,7 @@ Status sample_flow_matching(
     for (int i = 0; i < n_steps; ++i) {
         const float s_cur = sigmas[static_cast<size_t>(i)];
         const float s_next = sigmas[static_cast<size_t>(i + 1)];
-        CMOSS_RETURN_IF_ERROR(predict(s_cur));
+        CMOSS_RETURN_IF_ERROR(predict(i, s_cur));
         if (callback && !callback(i, n_steps, s_cur, denoised)) {
             return Status::Error(ErrorCode::Cancelled, "Sampling cancelled");
         }
@@ -339,8 +404,7 @@ Status sample_flow_matching(
         old_denoised = denoised;
     }
 
-    out_latent_nchw = std::move(x);
-    return Status::Ok();
+    return finish();
 }
 
 } // namespace cmoss

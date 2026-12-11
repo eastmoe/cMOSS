@@ -19,6 +19,7 @@ namespace cMOSS.Installer.Setup.Pages
         private readonly CheckBox _autoStartToggle;
         private readonly CheckBox _keepDitToggle;
         private readonly CheckBox _ramUniqueToggle;
+        private readonly CheckBox _teaCacheToggle;
         private readonly TextBox _vramBudgetBox;
 
         public string StepTitle { get { return "网络服务"; } }
@@ -146,6 +147,16 @@ namespace cMOSS.Installer.Setup.Pages
                 "开启后，服务端按需映射模型文件，关闭整份权重的进程 RAM 缓存，可大幅降低系统内存占用；适合小内存环境（默认关闭）。"));
             memBody.Children.Add(ramUniqueRow);
 
+            _teaCacheToggle = new CheckBox
+            {
+                Content = "启用 TeaCache 加速采样",
+                IsChecked = true,
+                Margin = new Thickness(0, 0, 0, 8),
+                ToolTip = "在相邻采样步之间复用 DiT 残差。会占用少量显存，生成细节可能变化。"
+            };
+            _teaCacheToggle.SetResourceReference(FrameworkElement.StyleProperty, "FluentCheckBoxStyle");
+            memBody.Children.Add(_teaCacheToggle);
+
             Grid vramRow = new Grid();
             vramRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(220) });
             vramRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(100) });
@@ -211,6 +222,7 @@ namespace cMOSS.Installer.Setup.Pages
             _autoStartToggle.IsChecked = state.AutoStartOnBoot;
             _keepDitToggle.IsChecked = state.KeepDitOnGpu;
             _ramUniqueToggle.IsChecked = state.RamUnique;
+            _teaCacheToggle.IsChecked = state.TeaCache;
             _vramBudgetBox.Text = state.VramBudgetGb.ToString(System.Globalization.CultureInfo.InvariantCulture);
             CheckPort();
         }
@@ -234,6 +246,7 @@ namespace cMOSS.Installer.Setup.Pages
             state.AutoStartOnBoot = _autoStartToggle.IsChecked == true;
             state.KeepDitOnGpu = _keepDitToggle.IsChecked == true;
             state.RamUnique = _ramUniqueToggle.IsChecked == true;
+            state.TeaCache = _teaCacheToggle.IsChecked == true;
             state.VramBudgetGb = budget;
 
             string iniPath = Path.Combine(state.InstallDir, "config.ini");

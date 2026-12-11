@@ -197,6 +197,8 @@ Status write_commented_ini(const fs::path& ini_file, const ServerConfig& cfg) {
         << "keep_dit_on_gpu = " << (cfg.keep_dit_on_gpu ? "true" : "false") << "\n"
         << "# 单份权重驻留（true / false），按需映射模型文件，关闭整份权重的 RAM 缓存\n"
         << "ram_unique = " << (cfg.ram_unique ? "true" : "false") << "\n"
+        << "# 使用 TeaCache 复用相邻采样步的 DiT 残差，减少重复计算（true / false）\n"
+        << "tea_cache = " << (cfg.tea_cache ? "true" : "false") << "\n"
         << "# 本进程推理显存预算（GiB），0 = 自动（最多 24 GiB）\n"
         << "vram_budget_gb = " << cfg.vram_budget_gb << "\n\n"
         << "[storage]\n"
@@ -380,6 +382,10 @@ Result<ServerConfig> load_or_create_server_ini(
             } else if (key == "ram_unique") {
                 if (!parse_bool_strict(val, cfg.ram_unique)) {
                     return ini_parse_error(line_no, "memory.ram_unique 必须为 true 或 false: " + val);
+                }
+            } else if (key == "tea_cache") {
+                if (!parse_bool_strict(val, cfg.tea_cache)) {
+                    return ini_parse_error(line_no, "memory.tea_cache 必须为 true 或 false: " + val);
                 }
             } else if (key == "vram_budget_gb") {
                 if (val.empty()) {
