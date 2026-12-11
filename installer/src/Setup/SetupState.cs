@@ -84,7 +84,7 @@ namespace cMOSS.Installer.Setup
 
         public SetupState()
         {
-            Version = ReadEmbeddedText("version.txt", "0.0.11").Trim();
+            Version = ReadEmbeddedText("version.txt", "0.0.12").Trim();
             IsDarkTheme = FluentTheme.IsSystemDarkTheme();
             ExistingInstall = RegistryHelper.ReadExistingInstall();
 
